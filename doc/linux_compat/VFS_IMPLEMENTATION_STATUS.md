@@ -16,7 +16,7 @@
 | 命名空间 | 树形 `vfs_namespace` |
 | fd 表 | page_slice 容器 + server handle（方案 B） |
 | mount | 路径只走 mount 表；`source` 选实例；按设备 `blk_vdN`/`fat_vdN`；最后一次 vfat umount 停无引用 FAT。pivot 仍后置 |
-| page cache | cpio 小文件读缓存 |
+| page cache | 盘文件 READ 回填 + S2b 脏页写回；ramfs 写穿缓存；cpio overlay 丢弃 |
 
 ---
 
@@ -64,6 +64,7 @@
 |---------|------|
 | `openat` / `*at` | compat abs path → RPC |
 | `read/write/close/fstat/lseek/getdents64` | compat fd → **handle** RPC |
+| `fsync` / `fdatasync` | compat fd → `KMSG_OP_VFS_FSYNC` |
 | `getcwd` / `chdir` | compat 本地 cwd（slice hdr） |
 | `dup` / `dup2` | compat + RETAIN |
 | `pipe2` | compat 本地 pipe 表 + fd 槽 |

@@ -215,7 +215,7 @@ servers/{vfs,cpio,ramfs,…}/  namespace / page cache / mount；leaf 分模块�
 ## 下一批实现顺序（建议）
 
 1. **P3-4** bind mount（P3-5 已落地）。
-2. **PC-7 / O_DIRECT**；块设备 writeback。
+2. **PC-7 / O_DIRECT**。盘 page cache 写回已由 S2b 落地（`fsync`、周期写回、umount 前写回）。
 3. **P5-2** statx；**P6-7/8** 文档收尾。
 
 ---

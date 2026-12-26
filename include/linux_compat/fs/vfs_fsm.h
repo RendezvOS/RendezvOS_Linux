@@ -39,6 +39,9 @@ typedef enum vfs_fsm_kind {
         VFS_KIND_GETDENTS,
         VFS_KIND_READLINK,
         VFS_KIND_MOUNT,
+        VFS_KIND_FSYNC,
+        VFS_KIND_UMOUNT,
+        VFS_KIND_WB,
 } vfs_fsm_kind_t;
 
 typedef enum vfs_fsm_step {
@@ -55,6 +58,9 @@ typedef enum vfs_fsm_step {
         VFS_STEP_READDIR,
         VFS_STEP_READLINK,
         VFS_STEP_IO_RW,
+        VFS_STEP_IO_RMW,
+        VFS_STEP_WB_PAGE,
+        VFS_STEP_WB_FLUSH,
 } vfs_fsm_step_t;
 
 #endif /* _LINUX_COMPAT_FS_VFS_FSM_H_ */

@@ -306,6 +306,23 @@ static void test_backend_register(void)
         expect_handled("BACKEND_REGISTER", r);
 }
 
+static void test_fsync(void)
+{
+        i64 r;
+
+        r = servers_ut_rpc(VFS_SERVER_PORT_NAME, KMSG_OP_VFS_FSYNC,
+                           VFS_KMSG_FMT_FSYNC, (i32)0);
+        mark(servers_ut_expect_eq(S, "FSYNC_bad", r, -LINUX_EBADF));
+
+        if (g_open_h <= 0) {
+                servers_ut_skip(S, "FSYNC", "no handle");
+                return;
+        }
+        r = servers_ut_rpc(VFS_SERVER_PORT_NAME, KMSG_OP_VFS_FSYNC,
+                           VFS_KMSG_FMT_FSYNC, (i32)g_open_h);
+        expect_handled("FSYNC", r);
+}
+
 static void test_be_done_spurious(void)
 {
         error_t e;
@@ -330,6 +347,7 @@ int servers_ut_vfs_run(void)
         test_open();
         test_fstat_lseek_retain();
         test_read_write();
+        test_fsync();
         test_close();
         test_stat_family();
         test_getcwd_chdir_validate();

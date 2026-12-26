@@ -77,6 +77,7 @@
         X(BACKEND_REGISTER, KMSG_OP_VFS_BACKEND_REGISTER)\
         X(READLINKAT, KMSG_OP_VFS_READLINKAT)           \
         X(FACCESSAT, KMSG_OP_VFS_FACCESSAT)             \
+        X(FSYNC, KMSG_OP_VFS_FSYNC)                     \
         X(BE_DONE, VFS_MSG_BE_DONE)
 
 /* ---- leaf backend ops (cpio / ramfs share opcode band) ---- */

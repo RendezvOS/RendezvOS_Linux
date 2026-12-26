@@ -29,8 +29,8 @@
 
 | 门 | 命令 | 最近一次配对通过 |
 |----|------|------------------|
-| 用户态测例 | `make ARCH=<arch> run`（默认 `sh /disk/tests/run_all.sh`） | 2026-12-18，x86_64 + aarch64：`pass=53 fail=0` |
-| server 入站消息套件 | `make ARCH=<arch> SERVER_UT=1 run` | 2026-12-18，x86_64 + aarch64：`pass=93 fail=0 skip=6` |
+| 用户态测例 | `make ARCH=<arch> run`（默认 `sh /disk/tests/run_all.sh`） | 2026-12-22，x86_64 + aarch64：`pass=54 fail=0` |
+| server 入站消息套件 | `make ARCH=<arch> SERVER_UT=1 run` | 2026-12-22，x86_64 + aarch64：`pass=118 fail=0 skip=0` |
 
 两道门**一次 boot 只能跑一道**（原因见 §9 坑 1）。历史配对记录只追加进 [`CROSS_ARCH_VERIFICATION_LOG.md`](doc/linux_compat/CROSS_ARCH_VERIFICATION_LOG.md)。
 
@@ -297,7 +297,7 @@ core 不给 waitqueue（§2.1），但给了比"自己写自旋"好得多的出�
 
 ### 调试流程（遇到崩溃/卡死必读）
 
-**先定性再 dump**：卡死先查**消息序 / nest cookie / 步进游标是否被 restart**——多数楔死是 §2.4/§3.2 的协议序错了，不是竞态。**禁止**加设备 mutex 或自旋「绕过」：那正是 FSM 形态要消灭的东西，而且会亲手把 §2.4 事实 3 的楔死做出来。
+**先定性再 dump**：先扫完整 log，看有没有 trap / fault / panic，以及测试是否中途停掉。系统已经崩了，后面的 `brk=0`、符号像 NULL 往往只是后果。卡死先查**消息序 / nest cookie / 步进游标是否被 restart**——多数楔死是 §2.4/§3.2 的协议序错了，不是竞态。**禁止**加设备 mutex 或自旋「绕过」：那正是 FSM 形态要消灭的东西，而且会亲手把 §2.4 事实 3 的楔死做出来。
 
 1. `make ARCH=x86_64 run LOG=true`，看问题类型与大概位置（**`qemu.log` 只有带 `LOG=true` 才生成**）
 2. 死循环会重复打印 → `timeout 20s make ARCH=x86_64 run LOG=true` 截断

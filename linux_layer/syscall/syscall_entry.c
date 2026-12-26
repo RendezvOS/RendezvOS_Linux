@@ -195,6 +195,10 @@ void syscall(struct trap_frame *syscall_ctx)
         case __NR_close:
                 ret = sys_close((i32)syscall_ctx->ARCH_SYSCALL_ARG_1);
                 break;
+        case __NR_fsync:
+        case __NR_fdatasync:
+                ret = sys_fsync((i32)syscall_ctx->ARCH_SYSCALL_ARG_1);
+                break;
         case __NR_ioctl:
                 ret = sys_ioctl((i32)syscall_ctx->ARCH_SYSCALL_ARG_1,
                                 (u32)syscall_ctx->ARCH_SYSCALL_ARG_2,

@@ -811,7 +811,7 @@ i64 vfs_namespace_unlink_commit(const char *norm)
                 node->overlay = false;
         }
 
-        vfs_page_cache_drop(norm);
+        vfs_page_cache_discard(norm);
         node->deleted = true;
         return 0;
 }

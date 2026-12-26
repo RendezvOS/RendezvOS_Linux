@@ -3,7 +3,638 @@
 > **Purpose**: Record **paired** x86_64 / aarch64 runs after proc/signal/wait milestones.
 > Harness PASS alone is insufficient — compare **stdout structure** and kernel-side noise.
 
-**Last updated**: 2026-12-20（S2 页吸附回填 + FAT async stop 自 RPC 修复 · **x86_64 + aarch64**）
+**Last updated**: 2026-12-26（restore system deliver pre-stage/post-stage ownership · **x86_64 + aarch64** 双门）
+
+---
+
+## 2026-12-26 — restore system deliver pre-stage/post-stage ownership
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 恢复 `ipc_system_*` 原契约：stage 前失败消息仍归调用者；stage 成功后，成功由 transfer 消耗，失败清槽并 `ref_put`。`create_message_with_msg` 分配失败不再在函数内 put `Msg_Data`。`ipc_transfer_message` fill 失败仍直接 put 发送侧节点。调用方不再在 staged 失败后 put。`ipc_rpc_deliver_owned` 恢复 spare ref。`port.c` 去掉后来加上的 `-E_RENDEZVOS` 判定，恢复失败即 put。默认 `SERVER_UT=0` x86_64 镜像已恢复。
+
+---
+
+## 2026-12-26 — system deliver keeps the create ref on failure
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `create_message_with_msg` 成功后调用者已持有 `Message_t` 引用 1。`ipc_system_*` 失败只清 `send_pending_msg`，不再 put。成功仍由 transfer 消耗那一份。timer / notify / sleep / futex / wait / block_wake / port-close 失败路径由调用者 put。`create_message_with_msg` 分配失败会放下对 `Msg_Data` 的那次 get。默认 `SERVER_UT=0` x86_64 镜像已恢复。
+
+---
+
+## 2026-12-26 — time.c inline single-use helpers and drop extra scopes
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `time.c` 内联 `timer_event_defer_one` / `timer_event_on_defer` / `timer_have_deferred`，去掉 ISR 里只为声明局部变量而开的内层括号。`rendezvos_timer_event_exist_inner` 收成 `static`。`timer_deliver_deferred` 直接看 `timer_notify_defer` 是否为空，不再套一层 helper。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — irq_notify_deliver_deferred uses live dest pointer
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_notify_deliver_deferred` 去掉本地 dest 快照，get/send/put 直接用 `&notify->dest`。ISR 与 leave drain 发送窗口内 dest 不会被改。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — irq_notify_deliver_deferred cleanup
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_notify_deliver_deferred` 用 `goto out_put_dest` 收拢 `ipc_dest_put`。活 dest 仍先快照再 get/send/put。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — bind handshake msg naming; TLB IPI id starts invalid
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: bind 握手槽改为 `irq_notify_bind_msg` / `irq_notify_bind_message`。x86 TLB 的 `smp_tlb_ipi_id` 初始化为 `IPI_ID_INVALID`，去掉 `smp_tlb_ipi_ready`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。已 review 的 `core/docs/v0.1/full/` 仍写着旧 ready 标志，本批未改。
+
+---
+
+## 2026-12-26 — bind IPI wait unbounded like TLB shootdown
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 去掉 `IRQ_NOTIFY_BIND_WAIT_SPINS`。`irq_notify_bind_remote` 的 busy / done 等待改成与 x86 TLB shootdown 相同的无界 `arch_cpu_relax()`。`smp_ipi_send` 失败仍清 `busy`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — drop irq_notify_bind_ipi_ready
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 去掉 `irq_notify_bind_ipi_ready`。remote bind 不再每次复查 IPI 是否已 init。BSP 注册仍以 `irq_notify_bind_ipi_id != IPI_ID_INVALID` 防重复。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — ISR and deferred share irq_notify_deliver_deferred
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_notify_isr` 在 gate 空闲且线未挂起时改调 `irq_notify_deliver_deferred`。收回只剩一个发送入口后的 `irq_notify_send`。bind 函数按 owner / remote / IPI / init / public bind 排在一起。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — drop irq_notify_clear and drop_bound
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 去掉 `irq_notify_clear` 和 `irq_notify_drop_bound`。unbind / rebind / `irq_global_free` 各自快照 dest、写入或置零 `notify`、再 `ipc_dest_put`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-26 — notify bind cleanup and payload assignment
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 收回只调用一次的 `irq_notify_bind_apply` / `irq_notify_bind_wait_flag` / `irq_notify_bound`。bind 在 dest get 之后整份写入 `irq_notify_bind`；clear 整份置零。`irq_register_deferred` 仍只写 `deliver` / `ctx`，不拷 `link`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-25 — deferred hooks stay installed; detach only unlinks
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: deferred 钩子装上后保留到下一次 `irq_register_deferred` 替换。`NULL deliver` 表示这条 IRQ 不做 deferred。register 只在 `deliver` 和 `ctx` 都相同时直接成功。`irq_deferred_detach` 只摘 pending 链。`irq_global_free` 与 local `register_irq_handler` 走 detach。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-25 — notify payload helpers
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_register_deferred` 先 lookup 再处理 `NULL deliver`。global 登记按传入 `cpu_id` 找槽。notify 内部函数和 `irq_notify_clear` 只碰 `irq_notify_bind`；deferred `ctx` 指向 `entry->notify`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-24 — irq_notify / irq_deferred claim-free split
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 去掉 `irq_notify_entry_attach` / `detach`。`irq_notify` 只管 dest 与 `irq_notify_entry_clear`。`irq_global_alloc` 经 `irq_register_deferred` 装上 `irq_notify_deliver_deferred`。`irq_global_free` 分别 `irq_deferred_clear`、`irq_notify_entry_clear`、清 `ack`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-24 — deferred drain walk to snapshot tail
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_deliver_deferred` 主循环改成从头处理到快照尾。去掉 `last` 和开中断后的 valid 复查。快照尾若被 clear 摘走，这一批结束。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-24 — deferred drain snapshot tail
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 未跑 | 未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: outermost leave 只保留一条 per-CPU pending 链。drain 开始时记下尾节点，只交付这一批。失败节点挪到当前队尾，落到快照之后；开中断窗口里新 pend 的节点也落到快照之后。两者都等下一次 leave。去掉 `work` / `later` / `irq_pending_move_all`。默认 `SERVER_UT=0` x86_64 镜像已恢复。本批未跑 `SERVER_UT`。
+
+---
+
+## 2026-12-23 — owner-CPU dest bind
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: claimed IRQ 的 dest 只由 owner CPU 读写。同核 bind 关本核中断；异核走现有软 IPI（填 owner 槽、门铃、等 done）。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-23 — deferred deliver returns pending
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `struct irq_deferred` 只留 `deliver`。它返回这次补送之后是否仍欠工作；drain 据此 unlink 或留下。去掉 notify 的 per-CPU keep 旁路和单独的 `have` 钩子。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-23 — unbound ack-only and per-node irq-off send
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 未 bind 的设备 IRQ 只 ack，不入 pending 链、不发消息。同一条已 bind 线靠 pending 链成员合并。每个节点的 take / deliver/send / unlink-or-keep 关本 CPU 中断，只在节点之间开中断。`irq_notify_bind` 只存 dest，不补送未 bind 期间丢掉的 IRQ。去掉 `notify_pending` 与 `notify_sending`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-23 — per-node irq-off deferred drain
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 最外层 leave 只在挪 pending 链时关本 CPU 中断；每个节点的 `deliver` 开中断做。失败或未绑定的条目本轮不重试，等下一次 leave。deliver 期间新挂上的节点在本次 leave 返回前再给一次机会。timer 节点上的 deferred one-shot 仍整批关中断。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-23 — pending IRQ list and irq-off deferred drain
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 推迟时把 IRQ 挂上 per-CPU pending 链。最外层 leave 关本 CPU 中断后只排这条链，不再扫已注册钩子，也不再 round 重试。失败或未绑定的条目留在链上，等下一次 leave。`GLOBAL_IRQ_COMMON` 把设备 ack 收成 `struct irq_ack`。`notify_pending` 仍给 bind / 合并用。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-23 — unified per-CPU deferred IRQ list
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `struct irq_deferred` 带 `link`。安装钩子时挂到该 CPU 的 `irq_deferred_list`，清除时摘链。最外层 leave 只走这条已注册链表；timer local 与 claimed global 共用。defer 只置 pending，ISR 不改链表。`timer_notify_defer` 仍是 timer 事件表。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — extract shared `irq_deferred` hooks
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: local 与 claimed global IRQ 共用 `struct irq_deferred`。`irq_register_deferred` 直接收这份结构。leave 路径用 `irq_deferred_run` 跑钩子。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — embed `irq_notify_bind` on claimed global IRQ
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `struct irq_notify_bind` 下到 `irq_space_common.h`，claimed global 条目用同一份 payload。timer 仍走 `local_irq`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — fold `irq_deferred_deliver` into outermost leave
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 收回只有 `irq_reentry_leave` 一个调用者的 `irq_deferred_deliver`。最外层 leave 直接做 delivering 标志与有界 round，再调 `irq_deliver_deferred`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — simplify IRQ deferred walk
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 去掉 `irq_deferred_scan`、hook 包装函数和 `for_each` 回调。`irq_deliver_deferred` 直接扫本 CPU local 槽，claimed global 线由 `irq_notify_deliver_claimed` 扫，返回是否仍有 pending。`time.c` 把 `timer_deliver_deferred` 挪回其调用的 helper 之后，避免未声明引用。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — IRQ deferred hooks on local and claimed global entries
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `local_irq` 与 claimed global IRQ 共用 `have_deferred` / `deliver_deferred` / `deferred_ctx`。timer 注册到本 CPU 的 local timer IRQ；device notify 在 attach 时装上同一组钩子。`irq_deferred_deliver` 只走这些钩子，不再特化 timer / notify 名字。device `ack` 仍在 ISR 发送前；controller EOI 仍在 `trap_handler`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — fold `timer_event_send_owned` / `irq_notify_send_owned`
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_notify_bind` 改为携带 `ipc_dest`。收回只有一个调用者的 `timer_event_send_owned` 与 `irq_notify_send_owned`，组 kmsg 与 `ipc_system_send` 回到 `timer_event_deliver_kmsg` / `irq_notify_send`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — `ipc_dest` + `ipc_system_send`
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core/compat**: 去掉 `ipc_notify_*`。对端收成 `ipc_dest`，系统发送收成 `ipc_system_send`，声明在 `ipc.h`（不包含 `thread.h`）。timer / IRQ 各自构造 kmsg 再发送。IRQ 项内嵌 `notify_dest`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — Shared `ipc_notify_target` (thread/port, no union/kind)
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core/compat**: timer 与 IRQ notify 共用 `ipc_notify_target`（`thread` / `port` 两个成员；恰好其一有效）和 `ipc_notify_send_q`。`port_put` 为 NULL 时走 `free_message_port_ref`。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-22 — IRQ reentry / deferred-deliver rename
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core/docs**: 门改名为 `irq_reentry_*`，补发改名为 `irq_deferred_deliver` / `irq_notify_deliver_pending` / `timer_deliver_deferred`。pending 字段名未改。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-21 — IRQ notify + MM gate review fixes
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core/compat**: drain 改为有界重试；timer defer 成员改为走 defer 链表；one-shot 回树失败则回到 defer 列表；drain 在 pop 到 deliver 之间关中断。`irq_mm_leave` 下溢钳到 0。virtio-blk IRQ claim 失败则 bind 失败，失败路径释放已 claim 的 IRQ。默认 `SERVER_UT=0` x86_64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-21 — IRQ notify + per-CPU MM gate
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`**（含修复 bind 后连续 4 次 + 恢复默认镜像后再 1 次） |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: 设备 IRQ 改为 core notify；本 CPU MM 嵌套计数非 0 时 ISR 只 ack 并记 pending，最外层 leave 再分配/投递。timer one-shot 走同一道门。实施中 `irq_notify_bind` 曾要求 binder 必须在 IRQ 亲和 CPU 上，blk data 线程不在该 CPU 时 bind 失败、`/disk` 未挂上；改为按 owner CPU 查找。默认 `SERVER_UT=0` aarch64 镜像已恢复后再跑 `run_all` 仍 `pass=54 fail=0`。
+
+---
+
+## 2026-12-21 — S2b 盘 page cache 写回
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=118 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**compat**: 盘 WRITE 进 VFS 脏页；写回在 VFS 数据线程上 nest FAT WRITE/FLUSH。`/disk/tests/fsync` 两架构均 `[PASS]`：close 后、fsync 前 reopen 读到新字节，fsync 后再 reopen 仍一致。该测例失败时退出码非 0。`SERVER_UT` 含 `vfs::FSYNC_bad` 与 `vfs::FSYNC`。默认 `SERVER_UT=0` x86_64 镜像已恢复（`build/.server_ut_0`），恢复后再跑 `run_all` 仍 `pass=54 fail=0`，boot `/disk2/whoami ok`。
+
+实施中修过两处：CREATE 之后的 LOOKUP 曾清掉 mount 相对路径，FAT 对 `/disk/...` 返回 ENOENT，OPEN 映射成 EIO；缓存写成功后 helper 已释放 job，调用方再读 `need_commit` 触发内核缺页。
+
+---
+
+## 2026-12-20 — S1c 动态 `NO_INTERRUPT`
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=53 fail=0`** | **`pass=53 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=116 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh`（默认镜像，测例未链入） | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**compat**: blk 数据线程独占写 virtio `avail->flags`；收割走 mask → drain → unmask → 复查 `used->idx`。ISR 仍只 ack + 合并投 `IRQ_DONE`。`READ4K_unsuppress` / `INFLIGHT2_unsuppress` 在 I/O 结束后看到 `NO_INTERRUPT` 已清。IRQ 条数未作 pass/fail。默认 `SERVER_UT=0` x86_64 镜像已恢复（`servers_ut_blkdev_run` size 7）。boot `/disk2/whoami ok`。S1c 后第一次 x86 `run_all` 曾在 `getpid` 处内核 NULL（`0x8`）panic；随后 4 次 x86 `run_all`（含恢复默认镜像那次）与 aarch64 `run_all` 均 `pass=53 fail=0`，未再复现。
+
+---
+
+## 2026-12-20 — S1a/S1b/S3 审查修补
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=53 fail=0`** | **`pass=53 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=114 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh`（默认镜像，测例未链入） | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**compat**: used-pending 改为先读 `used->idx` 再 `rmb`；`n_waiting` 对 ISR 可见；FAT 一次排空 parked nest send；需求读在飞时不再对同一簇发预取。S1c 仍未做。默认 `SERVER_UT=0` x86_64 镜像已恢复。boot `/disk2/whoami ok`。
+
+---
+
+## 2026-12-20 — S1a 多扇区 / S1b 深度 K / S3 fat32 簇缓存
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=53 fail=0`** | **`pass=53 fail=0`** |
+| `SERVER_UT=1` | **`ALL PASS`** `pass=114 fail=0 skip=0` | 同左 |
+| CMDLINE | `sh /disk/tests/run_all.sh`（默认镜像，测例未链入） | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**compat**: blk 对齐段最多 8 扇区直达 DMA；深度 K=8，`INFLIGHT2_peak` 见到两笔在飞。非对齐读 `off+100` 长 2000。fat32 簇缓存第二次读 `/tests/manifest` 与第一次一致；`READ_fatut_bytes` 在 dirty 窗口不再被缓存填簇覆盖后 PASS。S1c 未做。墙钟对比未跑。默认 `SERVER_UT=0` x86_64 镜像已恢复。boot `/disk2/whoami ok`。
 
 ---
 

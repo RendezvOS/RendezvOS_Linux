@@ -100,6 +100,22 @@ If blocked, state blocker explicitly in review output/history.
   - #49 multiple children: exit_code 10, 20, 30
   - Fork/clone: `linux_thread_append_copy` clears child `boot_wait_cookie`
 
+## J) Linux compat disk / blk / FAT cache changes
+
+- Minimum:
+  - Paired `make ARCH=x86_64 run` and `make ARCH=aarch64 run` (`run_all`)
+  - Paired `make ARCH=<arch> SERVER_UT=1 run`
+  - Record in [`doc/linux_compat/CROSS_ARCH_VERIFICATION_LOG.md`](../linux_compat/CROSS_ARCH_VERIFICATION_LOG.md)
+- Required checks:
+  - `run_all` pass count does not regress（当前含 `/disk/tests/fsync`，`pass=54`）
+  - `/disk/tests/fsync` 失败时进程必须非 0 退出；只打印 `[FAIL]` 不够
+  - SERVER_UT covers aligned multi-sector I/O, unaligned residual read,
+    two blk requests in flight when depth >1, and `vfs::FSYNC`
+  - After blk I/O, SERVER_UT observes virtio interrupts unsuppressed
+    (`NO_INTERRUPT` cleared). IRQ-count reduction is not a pass/fail gate.
+  - After SERVER_UT, restore the default `SERVER_UT=0` image
+- Plan: [`doc/linux_compat/IO_PERF_PLAN.md`](../linux_compat/IO_PERF_PLAN.md)
+
 ## I) Linux compat time syscall changes
 
 - Minimum:

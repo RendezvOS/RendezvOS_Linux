@@ -1,7 +1,7 @@
 # Linux 兼容层 — 进展与追溯索引
 
 > **Purpose**: 单一入口，把 **路线图 → 实现状态 → 验证证据 → 决策** 串起来。  
-> **Last updated**: 2026-12-19（mount M0–M3 按设备实例 + 双盘；x86_64 + aarch64 `run_all` 53/53，`SERVER_UT` 103/103）
+> **Last updated**: 2026-12-21（S2b 写回过门）
 
 ---
 
@@ -53,8 +53,8 @@ doc/ai/DECISIONS.md      非显然设计选择（ADR-lite）
 | 证据 | 结果 |
 |------|------|
 | Cross-arch harness（正式） | 2026-07-09 x86_64 + aarch64 **52/52** → [`CROSS_ARCH_VERIFICATION_LOG.md`](CROSS_ARCH_VERIFICATION_LOG.md) |
-| busybox `run_all`（**盘上** `/disk/tests`） | 2026-12-20 x86_64 + aarch64 **`pass=53 fail=0`**（默认 `CMDLINE=sh /disk/tests/run_all.sh`，SMP=4；S2 页吸附修复之后） |
-| Server UT（`SERVER_UT=1`） | 2026-12-20 x86_64 + aarch64 **`pass=103 fail=0 skip=0`**，含 `/disk2` umount 停实例后再挂 |
+| busybox `run_all`（**盘上** `/disk/tests`） | 2026-12-21 x86_64 + aarch64 **`pass=54 fail=0`**（默认 `CMDLINE=sh /disk/tests/run_all.sh`，SMP=4；含 `/disk/tests/fsync`） |
+| Server UT（`SERVER_UT=1`） | 2026-12-21 x86_64 + aarch64 **`pass=118 fail=0 skip=0`**，含 `vfs::FSYNC` |
 
 **RPC 运行时（现行）**: blk / fat / vfs = **`ipc_fsm_*` 控制+数据**（协议见 `*_FSM.md`）；无等待 leaf（cpio/ramfs）= `ipc_rpc_coop_server_loop`；clean = `ipc_server_coop_loop`。权威：[`protocols/FSM_SERVER.md`](protocols/FSM_SERVER.md) · [`protocols/IPC_RPC_FRAMEWORK.md`](protocols/IPC_RPC_FRAMEWORK.md)。
 
@@ -115,7 +115,7 @@ busybox 已用路径齐。lookup 只走 mount 表；`source` 选实例；按设�
 ```text
 ✅ busybox + RPC + futex；✅ D0–D3 盘（FAT nest FSM + 步进解析 + /disk run_all）
 下一刀 → NEXT_PLAN.md：M3 其它（socket / 动态链接 / futex shared）
-其后：M3 其它
+其后：M3 其它（socket / 动态链接 / futex shared）
 后置：pivot `/` 到盘、swap、其它 virtio 设备、AHCI/NVMe、MSI
 ```
 
@@ -130,9 +130,9 @@ busybox 已用路径齐。lookup 只走 mount 表；`source` 选实例；按设�
 | Exec | [`SYSCALL_USER_RETURN_AND_EXECVE.md`](SYSCALL_USER_RETURN_AND_EXECVE.md) | [`EXECVE_IMPLEMENTATION_STATUS.md`](EXECVE_IMPLEMENTATION_STATUS.md) | log §2026-07-09 #8；busybox PID1 |
 | Time | [`archive/TIME_SUBSYSTEM_PLAN.md`](archive/TIME_SUBSYSTEM_PLAN.md) | §P4 polish | #16–#20 |
 | VFS | [`VFS_ARCHITECTURE.md`](VFS_ARCHITECTURE.md) | [`VFS_IMPLEMENTATION_STATUS.md`](VFS_IMPLEMENTATION_STATUS.md) · [`VFS_EVOLUTION.md`](VFS_EVOLUTION.md) | busybox gate |
-| Busybox / boot | [`BOOT_PATH_EVOLUTION.md`](BOOT_PATH_EVOLUTION.md) | [`NEXT_PLAN.md`](NEXT_PLAN.md) | 盘上 `run_all` **53/53**（x86_64 + aarch64，2026-12-18） |
-| Disk / virtio | [`archive/DISK_FAT32_PLAN.md`](archive/DISK_FAT32_PLAN.md) | [`protocols/FAT32_FSM.md`](protocols/FAT32_FSM.md) · [`protocols/BLKDEV_FSM.md`](protocols/BLKDEV_FSM.md) | x86_64 + aarch64 `/disk` `pass=53 fail=0` |
-| Mount / 后端 | [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md) | M0–M3 ✅ | x86_64 + aarch64 `run_all` 53/53；`SERVER_UT` 103/103 |
+| Busybox / boot | [`BOOT_PATH_EVOLUTION.md`](BOOT_PATH_EVOLUTION.md) | [`NEXT_PLAN.md`](NEXT_PLAN.md) | 盘上 `run_all` **54/54**（x86_64 + aarch64，2026-12-21） |
+| Disk / virtio | [`archive/DISK_FAT32_PLAN.md`](archive/DISK_FAT32_PLAN.md) | [`protocols/FAT32_FSM.md`](protocols/FAT32_FSM.md) · [`protocols/BLKDEV_FSM.md`](protocols/BLKDEV_FSM.md) | x86_64 + aarch64 `/disk` `pass=54 fail=0`；`SERVER_UT` 118/118 |
+| Mount / 后端 | [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md) | M0–M3 ✅ | x86_64 + aarch64 `run_all` 54/54 |
 | futex | DECISIONS 2026-12-03 | `linux_layer/sync/sys_futex.c` | `test_futex_basic` PASS |
 | IPC RPC | [`protocols/IPC_RPC_FRAMEWORK.md`](protocols/IPC_RPC_FRAMEWORK.md) | 三形态 ✅ | — |
 | MM | [`MM_AND_COW.md`](MM_AND_COW.md) | Phase 1 + radix | #35 brk 等 |
@@ -167,6 +167,7 @@ busybox 已用路径齐。lookup 只走 mount 表；`source` 选实例；按设�
 | **core** | HEAD gitlink **`v0.1.2`**（`e4dbda9`） |
 | **盘/FAT** | **D0–D3 ✅** + blk/fat/vfs `ipc_fsm_*` + **FAT 步进 FSM** + **FAT 可写**；方案已归档 `archive/DISK_FAT32_PLAN.md`；测例在 `disk.img`→`/disk/tests` |
 | **mount** | M0–M3 落地：mount 表路由、source、按设备 blk/FAT、umount 停无引用 FAT、双盘 |
-| 验证 | 2026-12-20 x86_64 + aarch64 盘上 **`pass=53 fail=0`**；`SERVER_UT=1` **`pass=103 fail=0 skip=0`** |
+| **I/O 性能** | S2 / S2b / S1a / S1b / S3 / S1c ✅。方案 [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md)；S4 swap 冻结 |
+| 验证 | 2026-12-21 x86_64 + aarch64 盘上 **`pass=54 fail=0`**；`SERVER_UT=1` **`pass=118 fail=0 skip=0`** |
 
 **下一刀**：见 [`NEXT_PLAN.md`](NEXT_PLAN.md)（M3 其它）。

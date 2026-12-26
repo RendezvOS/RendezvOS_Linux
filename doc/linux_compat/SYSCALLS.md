@@ -199,7 +199,7 @@ After Phase 2 proc/signal/wait work, record **paired** runs here:
 **设计**: [`protocols/VFS_SERVER_IPC.md`](protocols/VFS_SERVER_IPC.md) · **演进**: [`VFS_EVOLUTION.md`](VFS_EVOLUTION.md)  
 **状态**: [`VFS_IMPLEMENTATION_STATUS.md`](VFS_IMPLEMENTATION_STATUS.md)
 
-已接线且 gate 依赖：open/openat、read/write/close、fstat、getcwd/chdir、getdents64、mkdir/unlink、rename/link、dup*、pipe/pipe2、fcntl、poll/ppoll、mount/umount2、VFS **cd + leaf** RPC。
+已接线且 gate 依赖：open/openat、read/write/close、fsync/fdatasync、fstat、getcwd/chdir、getdents64、mkdir/unlink、rename/link、dup*、pipe/pipe2、fcntl、poll/ppoll、mount/umount2、VFS **cd + leaf** RPC。
 
 剩余为演进（`/dev`、后端切换、statx…），**不是**「Phase 4 还没开始」。
 

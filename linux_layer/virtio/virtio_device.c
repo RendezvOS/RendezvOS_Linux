@@ -6,15 +6,11 @@
 #include <rendezvos/device/device.h>
 #include <rendezvos/error.h>
 #include <rendezvos/ipc/ipc.h>
-#include <rendezvos/ipc/kmsg.h>
-#include <rendezvos/ipc/kmsg_system.h>
 #include <rendezvos/ipc/message.h>
 #include <rendezvos/smp/percpu.h>
 #include <rendezvos/task/thread.h>
+#include <rendezvos/trap/irq_notify.h>
 #include <rendezvos/trap/trap.h>
-
-#define KMSG_OP_VIRTIO_VQ_WAKE  (KMSG_OP_SYSTEM_END + 1u)
-#define KMSG_FMT_VIRTIO_VQ_WAKE "q"
 
 void virtio_device_reset(struct virtio_device *vdev)
 {
@@ -66,18 +62,26 @@ error_t virtio_finalize_features(struct virtio_device *vdev, u64 wanted)
         return REND_SUCCESS;
 }
 
-error_t virtio_request_irq(struct virtio_device *vdev,
-                           void (*handler)(struct trap_frame *tf))
+static void virtio_irq_ack_ctx(void *ctx)
+{
+        struct virtio_device *vdev = ctx;
+
+        if (vdev && vdev->ops && vdev->ops->ack_irq)
+                vdev->ops->ack_irq(vdev);
+}
+
+error_t virtio_request_irq_notify(struct virtio_device *vdev)
 {
         local_irq_id_t local;
         error_t err;
 
-        if (!vdev || !handler || !vdev->dev)
+        if (!vdev || !vdev->dev)
                 return -E_IN_PARAM;
         if (vdev->irq_bound)
                 return REND_SUCCESS;
 
-        err = device_request_irq(vdev->dev, handler, IRQ_NEED_EOI, &local);
+        err = device_request_irq(vdev->dev, virtio_irq_ack_ctx, vdev,
+                                        IRQ_NEED_EOI, &local);
         if (err != REND_SUCCESS)
                 return err;
 
@@ -134,28 +138,6 @@ static void virtio_vq_drain_port(void)
 
         while ((msg = dequeue_recv_msg()) != NULL)
                 ref_put(&msg->ms_queue_node.refcount, free_message_ref);
-}
-
-void virtio_vq_isr_ack_wake(struct virtio_device *vdev,
-                            struct virtio_vq_waiter *w)
-{
-        Msg_Data_t *md;
-        Message_t *msg;
-
-        if (vdev && vdev->ops && vdev->ops->ack_irq)
-                vdev->ops->ack_irq(vdev);
-        if (!w || !w->port_ready)
-                return;
-
-        md = kmsg_create(w->port.service_id, KMSG_OP_VIRTIO_VQ_WAKE,
-                         KMSG_FMT_VIRTIO_VQ_WAKE, (i64)0);
-        if (!md)
-                return;
-        msg = create_message_with_msg(md);
-        ref_put(&md->refcount, free_msgdata_ref_default);
-        if (!msg)
-                return;
-        (void)ipc_system_try_deliver(&w->port, msg, true);
 }
 
 error_t virtio_vq_wait_buf(struct virtqueue *vq, struct virtio_vq_waiter *w,

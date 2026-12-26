@@ -5,6 +5,86 @@ Format: Context / Decision / Consequences.
 
 ---
 
+## 2026-12-26 | Soft-IPI handshake payload is a msg; consumer id starts invalid
+
+- Context: Bind named its per-CPU handshake slot `irq_notify_bind_ipi`, while x86 TLB already used `smp_tlb_flush_msg`. TLB left `smp_tlb_ipi_id` uninitialized and gated register/send on `smp_tlb_ipi_ready`, because BSS `0` is a legal first IPI id.
+- Decision: Handshake payload structs use the `_msg` suffix; the per-CPU object uses `_message`. `*_ipi_id` / `*_ipi_fn` / `*_ipi_init` stay on the doorbell. Consumer ids initialize to `IPI_ID_INVALID`. Register-once and “IPI not available yet” test that id. Drop `smp_tlb_ipi_ready`. Canonical for bind: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md). Reviewed `core/docs/v0.1/full/` TLB/IPI pages still describe the old ready flag until the maintainer names them.
+- Consequences: Bind and x86 TLB shootdown share the same naming and id sentinel. TLB still falls back to local-only flush while the id is invalid or the IRQ controller is not xAPIC/x2APIC.
+
+---
+
+## 2026-12-26 | Remote dest bind IPI wait is unbounded like TLB shootdown
+
+- Context: `irq_notify_bind_remote` copied the x86 TLB `busy / request_gen / done_gen` doorbell, then capped both waits at `IRQ_NOTIFY_BIND_WAIT_SPINS`. Done timeout returned `-E_REND_AGAIN` without clearing `busy`.
+- Decision: Busy and done waits are unbounded, like that TLB handshake. `smp_ipi_send` failure still clears `busy`. A missed owner IPI hangs; that hang is a separate IPI bug, not a bind timeout. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Bind no longer reports a recoverable timeout. Compat callers that bind dest during server start spin until the owner applies dest. TLB shootdown itself is unchanged.
+
+---
+
+## 2026-12-25 | Deferred hooks stay installed; detach only unlinks
+
+- Context: `irq_deferred_clear` both unlinked a pending node and dropped `deliver` / `ctx`. Notify dest must change when a server leaves and returns. Deferred hooks do not name that dest: claimed global delivery always retries `irq_notify_deliver_deferred` against the live `notify` payload, and timer always retries `timer_deliver_deferred`.
+- Decision: Once installed, deferred hooks stay until a later `irq_register_deferred` replaces them. NULL `deliver` is a valid install: that IRQ has no deferred work. Register returns success only when both `deliver` and `ctx` already match. `irq_deferred_detach` unlinks the pending node and births a still-zeroed local link; it does not drop hooks. `irq_global_alloc` installs notify deferred at claim. Timer installs at per-CPU init. `irq_global_free` and local `register_irq_handler` detach. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Dest bind/unbind does not touch deferred hooks. Free still detaches so a recycled slot cannot deliver an old pending notify. Compatibility code does not call `irq_register_deferred`.
+
+---
+
+## 2026-12-24 | irq_notify and irq_deferred stay separate on claim/free
+
+- Context: `irq_notify_entry_attach` only installed deferred notify hooks. `irq_notify_entry_detach` cleared `ack`, deferred hooks, and dest. Global entries already store `notify` and `deferred` as separate members.
+- Decision: `irq_notify` owns dest bind/send and `irq_notify_clear`. Notify helpers take the live `irq_notify_bind` payload. `irq_deferred` owns hook install/clear. `irq_global_alloc` installs `irq_notify_deliver_deferred` through `irq_register_deferred`, with `ctx` pointing at `entry->notify`. `irq_global_free` calls `irq_deferred_clear`, `irq_notify_clear`, then clears `ack`. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Drop `irq_notify_entry_attach` and `irq_notify_entry_detach`. Notify ISR may still `irq_deferred_pend` when the gate is busy or send fails; that is deferral, not notify owning the pending list.
+
+---
+
+## 2026-12-24 | Deferred drain is one pending list with a snapshot tail
+
+- Context: Outermost leave used three lists (`irq_pending_list`, stack `work`, stack `later`) so a failed node would not retry this leave while a node that pended during an IRQ-on gap still got one attempt before leave returned. That second attempt mixed new pends with failed nodes unless they were parked on a side list.
+- Decision: Keep one per-CPU pending list. Drain snapshots the tail and delivers only that batch. A failed node is moved to the current tail and lands after the snapshot. Nodes that pend while IRQs are restored also land after the snapshot. Both wait for the next outermost leave. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Drop `work`, `later`, and `irq_pending_move_all`. Leave may return with pending nodes that arrived during the drain; the next outermost leave retries them. Failed deliver still does not spin this leave.
+
+---
+
+## 2026-12-21 | Device IRQ is a core notify source; IRQ reentry gate defers IRQ alloc/send
+
+- Context: aarch64 `run_all` hung around `/disk/tests/*` load. Same-CPU / cross-CPU MCS deadlock when a device or timer ISR allocated and sent IPC while the interrupted kernel path was inside `kalloc` / `map` / `pmm` / radix. Kernel threads keep IRQs enabled; IRQ-caused allocation cannot be refused forever.
+- Decision: Non-fixed device IRQs install a core ISR (`device_request_irq`). The line may stay unbound; `irq_notify_bind` later names a thread or port plus kmsg `"q"`. A per-CPU atomic IRQ-reentry nesting count (`irq_reentry_*`) covers allocator, `Map_Handler`, pmm MCS, and radix entry locks. If the count is non-zero, the ISR acks and sets a coalesced pending bit. Outermost leave walks the deferred hooks on this CPU’s IRQs for pending device notifies and deferred timer one-shots. Soft IPI/TLB, exceptions, and syscall stay immediate. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Compat blk binds the data thread after the line is claimed. Timer expire delivery uses the same gate; expired one-shots leave the tree onto a per-CPU defer list. Do not irqsave MCS wait, split PTE/TLB, or ban IRQ IPC. The gate is same-CPU IRQ reentry, not an MM lock.
+
+---
+
+## 2026-12-24 | Claimed global IRQs always deliver through irq_notify_isr
+
+- Context: Device claim still called `register_irq_handler(..., irq_notify_isr)` after alloc already installed notify hooks. Global entries kept a per-entry ISR pointer so GIC extra could install an empty handler. Ordinary global lines are notify sources; dest bind stays a separate step.
+- Decision: Drop `irq_handler` from global entries. `trap_handler` sends every claimed global IRQ to `irq_notify_isr`. `register_irq_handler` is local-only. Claim writes `irq_attr`. GIC extra remains a global space: replicas stay claimed and unbound, so notify returns without a dest. Future LPI / MSI spaces are ordinary global notify spaces. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: `irq_enable` no longer waits for a handler pointer. Migrate does not re-register an ISR. Unclaimed global delivery still panics as unknown IRQ.
+
+---
+
+## 2026-12-24 | Deferred IRQ work lives in irq_deferred, not irq_space
+
+- Context: `irq_space` had grown deferred hook helpers, the per-CPU pending list, drain, and lazy list ensure. AP per-CPU memory is zeroed, so the list cannot be used until `INIT_LIST_HEAD`.
+- Decision: `irq_space` keeps global/local id mapping and the IRQ entries. Deferred install/pend/drain live in `irq_deferred`. Each CPU inits its pending list and its own local deferred nodes in `arch_start_core`. Each irq space inits global deferred nodes at create. Install, pend, and ISR do not lazy-init those links. `irq_deferred_clear` births a local node that is not yet valid, covering BSP writes to another CPU’s still-zeroed local slot. Local-node birth does not move into `arch_register_fixed_trap`. Pend and drain skip a pending list that fails `list_node_is_valid`. `list_empty` is unchanged. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: `virt_mm_init` may leave the reentry gate before that init; those leaves are no-ops until the list is valid. `DEFINE_INIT` is too late for timer defer. Leave still drains through `irq_deliver_deferred`.
+
+---
+
+## 2026-12-23 | Claimed-IRQ dest bind runs on the owner CPU
+
+- Context: Bind could run off the IRQ affinity CPU, so ISR/drain on the owner and bind on another CPU shared one dest and needed a snapshot protocol.
+- Decision: Dest is owner-local. Same-core bind irqsave. Remote bind reuses the existing soft IPI: fill the owner slot, doorbell, wait until the owner applies bind. Each CPU inits that IPI slot in `arch_start_core` after `smp_ipi_init`. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Binder threads still need not be pinned to `irq_cpu`. The caller must wait for owner bind before enabling device IRQ completion. Unbind and IRQ free drop dest on the owner as well. Claim installs notify hooks with `irq_notify_entry_attach`; free clears them with `irq_notify_entry_detach`.
+
+---
+
+## 2026-12-23 | Unbound IRQ is ack-only; deferred send stays irq-off per node
+
+- Context: Device notify kept `notify_pending` and `notify_sending` so unbound IRQs, remote bind replay, same-line coalesce, and send overlapping an IRQ-on deliver could share one line. Drain also restored IRQs around each node's `deliver`.
+- Decision: Unbound IRQ acks and does nothing else. Bind stores dest only. Same-line coalesce is pending-list membership. Each pending node's take, deliver/send, and unlink-or-keep stay irq-off; IRQs restore only between nodes. Canonical: [`IRQ_NOTIFY_REENTRY.md`](IRQ_NOTIFY_REENTRY.md).
+- Consequences: Drop `notify_pending` and `notify_sending`. IRQs that arrive before bind are discarded; the upper layer polls or waits for a later IRQ after bind. IPI waits at most one node's send.
+
+---
+
 ## 2026-12-19 | Mount model: path → longest-prefix mount; source selects FS instance
 
 - Context: Disk I/O for `/disk` already works, but backends are boot singletons. `mount` looks up the first port matching `fstype` and drops `source`. `/` and ramfs overlay bypass the mount table via `REG_ROOT` / `REG_OVERLAY`. Two FAT32 images would collide.

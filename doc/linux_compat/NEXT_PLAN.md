@@ -1,7 +1,7 @@
 # 下一步计划
 
 > **Purpose**: 兼容层**当前该干什么**的短入口（排队真源）。  
-> **Status**: live · 2026-12-19（盘 **D0–D3 ✅**；FAT **步进 FSM ✅** + **可写 ✅**；mount **M0–M3 ✅**；下一刀 = M3 其它：socket / 动态链接等）  
+> **Status**: live · 2026-12-21（盘 **D0–D3 ✅**；FAT **步进 FSM ✅** + **可写 ✅**；mount **M0–M3 ✅**；S2 **page cache 回填 ✅**；**S2b 写回 ✅**；**S1a/S1b/S3/S1c ✅**）  
 > **细节**：盘 I/O 分层 [`protocols/FAT32_FSM.md`](protocols/FAT32_FSM.md) / [`protocols/BLKDEV_FSM.md`](protocols/BLKDEV_FSM.md)；mount 方案已归档 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md)；盘方案 [`archive/DISK_FAT32_PLAN.md`](archive/DISK_FAT32_PLAN.md)。  
 > **Gate**：盘上 `run_all`；virtio sector 冒烟；`SERVER_UT=1` 全量入站消息。
 
@@ -29,13 +29,19 @@
 - **盘方案归档**：[`archive/DISK_FAT32_PLAN.md`](archive/DISK_FAT32_PLAN.md)（2026-12-19）。  
 - **FSM 数据面**：数据线程无 port；BIND/register 交换 `Thread_Base *`；nest `deliver_to`。  
 - **负例已记档**：阻塞 leaf→leaf、同址+锁/busy、单簇窗口振荡 — 勿回归（振荡条件是 **restart + 单簇**）。  
-- **Mount M0–M3**：路径只走 mount 表；`source` 选实例；按设备 `blk_vdN_listen` / `fat_vdN_listen`；最后一次 vfat umount 停无引用 FAT；双盘 `/disk` + `/disk2`。方案已归档 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md)。
+- **Mount M0–M3**：路径只走 mount 表；`source` 选实例；按设备 `blk_vdN_listen` / `fat_vdN_listen`；最后一次 vfat umount 停无引用 FAT；双盘 `/disk` + `/disk2`。方案已归档 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md)。  
+- **S2 page cache 回填**：盘文件 READ 页吸附 + fill-on-reply；2026-12-20 双架构门。  
+- **S1a 多扇区**：对齐段一笔最多 8×512 B，直达上层内核缓冲；残段仍走 512 B bounce。  
+- **S1b 深度 K=8**：per-job hang / bounce；drain 以 `used->idx != last_used_idx` 判空。  
+- **S3 fat32 簇缓存**：每实例 64 簇 LRU；需求读完成后链上预取 W=4（含目录簇）。  
+- **S1c 通知抑制**：blk 数据线程独占写 `avail->flags`；mask → drain → unmask → 复查 `used->idx`。ISR 仍只 ack + 投 `IRQ_DONE`。  
+- **S2b page cache 写回**：盘 WRITE 进脏页；VFS 数据线程 nest FAT WRITE/FLUSH；`fsync`/`fdatasync`、周期定时器、umount 先写回。2026-12-21 双架构 `run_all` **`pass=54 fail=0`**。
 
 ---
 
 ## 后置
 
-virtio-net / AHCI… 仍后置。**盘 I/O 性能与 swap 已开案**：设计见 [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md)（顺序 S2 → S1 → S3：**S2 page cache 盘文件回填已过双架构门**；S1 块层流水线/NAPI 化设计定案（§1.4 事件真源论）未动代码；S3 预取未开工；S4 swap 冻结——实施前需确认两个 core 语义问题 + §4.4/§4.5 回收协调边界）。pivot `/` 到盘仍后置：`/init`/busybox 仍在 cpio，ramfs 仍是可写 overlay。FAT `RENAME`/`LINK` 仍 `ENOSYS`。mount 模型见 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md) 与 live 协议。
+virtio-net / AHCI… 仍后置。**盘 I/O 性能与 swap 已开案**：设计见 [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md)（S2 / S2b / S1a / S1b / S3 / S1c ✅；S4 swap 冻结——实施前需确认 core 语义问题 + §4.4/§4.5 回收协调边界）。pivot `/` 到盘仍后置：`/init`/busybox 仍在 cpio，ramfs 仍是可写 overlay。FAT `RENAME`/`LINK` 仍 `ENOSYS`。mount 模型见 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md) 与 live 协议。
 
 ---
 

@@ -45,11 +45,20 @@ typedef struct vfs_fsm_job {
         bool follow_symlink;
         bool need_commit;
         vfs_inode_t ino;
+        u8 *pagebuf;
+        u64 pg_off;
+        u64 page_byte;
+        u64 umount_flags;
+        bool wb_flush;
+        char wb_hold[VFS_PATH_MAX];
+        struct vfs_fsm_job *wb_link;
 } vfs_fsm_job_t;
 
 typedef enum {
         VFS_FSM_DONE = 0,
         VFS_FSM_PARKED = 1,
+        /* Cached write could not take the bytes; job is still live. */
+        VFS_FSM_FALLBACK = 2,
 } vfs_fsm_disp_t;
 
 extern vfs_fsm_job_t *vfs_fsm_running;
@@ -71,6 +80,8 @@ void vfs_fsm_job_set_port(vfs_fsm_job_t *j, const char *port);
 error_t vfs_fsm_issue_be(vfs_fsm_job_t *j, vfs_backend_op_t op,
                          vfs_fsm_step_t step);
 error_t vfs_fsm_issue_rw(vfs_fsm_job_t *j, vfs_inode_t *ino, u64 offset);
+error_t vfs_fsm_issue_io(vfs_fsm_job_t *j, vfs_inode_t *ino, vfs_backend_op_t op,
+                         u64 offset, u64 len, void *buf, vfs_fsm_step_t step);
 vfs_fsm_disp_t vfs_fsm_park_or_eio(vfs_fsm_job_t *j, vfs_backend_op_t op,
                                    vfs_fsm_step_t step);
 bool vfs_fsm_retry_send(void);
@@ -82,6 +93,15 @@ vfs_fsm_disp_t vfs_fsm_start_getdents(vfs_fsm_job_t *j);
 void vfs_fsm_resume_getdents(vfs_fsm_job_t *j, i64 nested_result);
 vfs_fsm_disp_t vfs_fsm_start_rw(vfs_fsm_job_t *j);
 void vfs_fsm_resume_rw(vfs_fsm_job_t *j, i64 nested_result);
+
+vfs_fsm_disp_t vfs_fsm_start_fsync(vfs_fsm_job_t *j);
+vfs_fsm_disp_t vfs_fsm_start_umount(vfs_fsm_job_t *j);
+void vfs_fsm_resume_wb(vfs_fsm_job_t *j, i64 nested_result);
+vfs_fsm_disp_t vfs_fsm_wb_pump(vfs_fsm_job_t *j);
+bool vfs_fsm_handle_wb_timer(const kmsg_t *km);
+void vfs_fsm_wb_timer_start(void);
+bool vfs_fsm_rename_needs_wb(vfs_fsm_job_t *j);
+vfs_fsm_disp_t vfs_fsm_start_rename_wb(vfs_fsm_job_t *j);
 
 void vfs_fsm_on_client_msg(const kmsg_t *km);
 

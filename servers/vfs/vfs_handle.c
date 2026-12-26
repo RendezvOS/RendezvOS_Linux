@@ -203,3 +203,32 @@ bool vfs_handle_busy_under_path(const char *path)
 
         return false;
 }
+
+void vfs_handle_sync_path(const char *path, void *storage, u64 size)
+{
+        char norm[VFS_PATH_MAX];
+        u32 i;
+        u32 n;
+
+        if (!path) {
+                return;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        n = vfs_slice_table_count(&vfs_handle_tab);
+        for (i = 1; i < n; i++) {
+                vfs_open_handle_t *h = vfs_handle_at(i);
+
+                if (!h || !h->in_use) {
+                        continue;
+                }
+                if (strcmp_s(h->ino.path, norm, VFS_PATH_MAX) != 0) {
+                        continue;
+                }
+                if (storage) {
+                        h->ino.storage = storage;
+                }
+                if (size > h->ino.size) {
+                        h->ino.size = size;
+                }
+        }
+}

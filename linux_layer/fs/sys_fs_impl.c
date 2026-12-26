@@ -181,6 +181,22 @@ i64 sys_close(i32 fd)
         return linux_fd_close(sys_fs_current(), fd);
 }
 
+i64 sys_fsync(i32 fd)
+{
+        linux_proc_resource_t *current = sys_fs_current();
+        linux_fd_entry_t *ent;
+
+        ent = linux_fd_get(current, fd);
+        if (!ent) {
+                return -LINUX_EBADF;
+        }
+        if (ent->kind != LINUX_FD_VFS) {
+                return -LINUX_EINVAL;
+        }
+        return vfs_ipc_request_response(
+                KMSG_OP_VFS_FSYNC, VFS_KMSG_FMT_FSYNC, ent->vfs_handle);
+}
+
 i64 sys_read(i32 fd, u64 user_buf, u64 count)
 {
         linux_proc_resource_t *current = sys_fs_current();

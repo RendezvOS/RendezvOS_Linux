@@ -74,15 +74,13 @@ error_t virtio_finalize_features(struct virtio_device *vdev, u64 wanted);
 error_t virtio_add_status(struct virtio_device *vdev, u8 status);
 void virtio_device_reset(struct virtio_device *vdev);
 
-error_t virtio_request_irq(struct virtio_device *vdev,
-                           void (*handler)(struct trap_frame *tf));
+/** Core notify ISR; ack via @c ops->ack_irq. Bind later with @c irq_notify_global_bind. */
+error_t virtio_request_irq_notify(struct virtio_device *vdev);
 error_t virtio_release_irq(struct virtio_device *vdev);
 
 error_t virtio_vq_waiter_init(struct virtio_vq_waiter *w, u32 service_id);
-/** After successful @c virtio_request_irq: clear NO_INTERRUPT, enable irq wait. */
+/** After successful notify claim: clear NO_INTERRUPT, enable irq wait. */
 void virtio_vq_waiter_arm_irq(struct virtio_vq_waiter *w, struct virtqueue *vq);
-void virtio_vq_isr_ack_wake(struct virtio_device *vdev,
-                            struct virtio_vq_waiter *w);
 error_t virtio_vq_wait_buf(struct virtqueue *vq, struct virtio_vq_waiter *w,
                            void **cookie_out, u32 *len_out);
 

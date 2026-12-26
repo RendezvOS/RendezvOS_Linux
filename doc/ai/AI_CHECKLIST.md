@@ -57,7 +57,10 @@ If any section is missing, review is incomplete.
 - [ ] **Named constants**: Use named constants/macros for sentinel values; avoid undocumented numeric literals.
 - [ ] **Overflow safety**: Capacity/index arithmetic has overflow checks before allocation.
 - [ ] **Widened fetch vs caller buffer**: If a lower layer fetches more bytes than the caller requested (alignment, page snap, readahead), every copy-out path — hit and miss — writes at most the caller’s remaining length. Extra bytes may fill a cache; they must not enter the caller buffer.
+- [ ] **Dirty scratch owns the window**: If a job holds unflushed bytes in its scratch window, a later read/cache fill for a different key must not overwrite that scratch or retarget the window. Park the fill until the dirty window is written back.
 - [ ] **Lifetime validity**: Token/cached handle invalidation is explicit on reuse or teardown.
+- [ ] **No use after a helper frees the object**: If a helper replies and frees a job/object on some returns, the caller must not read that object afterward. Return a distinct status when the object stays live.
+- [ ] **Backend path stays backend-relative**: After a nested CREATE, the follow-up LOOKUP must use the same mount-relative path as the first LOOKUP. An absolute VFS path is not resolved by the mount backend.
 
 ### 2) Concurrency and Locking
 
@@ -67,6 +70,7 @@ If any section is missing, review is incomplete.
 - [ ] **Heavy operations outside lock**: Potentially expensive operations run outside locks when possible.
 - [ ] **Multi-queue fairness**: When multiple queues feed the same consumer, ensure all queues make progress (avoid starvation).
 - [ ] **Per-CPU ownership**: Mutations to per-CPU data structures must synchronize with the owner CPU.
+- [ ] **IRQ alloc vs per-CPU IRQ reentry**: If an ISR may allocate or send IPC, it must not do so while this CPU is inside allocator / map / pmm / radix mutation. Use a nesting count (`irq_reentry_*`), defer, and deliver deferred IRQ hooks on outermost leave. A single outermost-lock check is not enough: those entries are sequential, and per-CPU structures mutate even when no lock is held. Deferred leave must invoke hooks stored on the IRQ entry; a module-named special case on the leave path will be skipped the next time a new IRQ source defers work. Keep the walk itself a direct loop over the pending deferred entries. Drain snapshots the pending-list tail and delivers only that batch; failed nodes and nodes that pend during drain wait for the next leave. Each pending node stays irq-off for take, deliver/send, and unlink-or-keep; restore IRQs only between nodes so IPI waits at most one send. Unbound device IRQs ack and do nothing else. Claimed global IRQs have no per-entry ISR pointer; `trap_handler` delivers them through `irq_notify_isr`. `register_irq_handler` is local-only. Claimed-IRQ dest bind/unbind/drop runs on the owner CPU: same-core irqsave; another CPU marshals through the existing soft IPI handshake and waits for done before publishing the bind as complete. That busy/done wait is unbounded, like the matching IPI handshake on TLB shootdown; a timeout that returns without the owner finishing leaves dest unapplied and can leave the slot busy. `irq_notify` owns only dest/send; `irq_deferred` owns pending-list hooks. Claim/free in `irq_space` calls both; notify must not install, detach, or ack on behalf of the other members. Once installed, deferred hooks stay until a later register replaces them. NULL `deliver` means that IRQ has no deferred work. Register is a no-op only when both `deliver` and `ctx` already match. Detach unlinks a pending node and leaves the hooks. Init that per-CPU bind IPI slot in `arch_start_core` after `smp_ipi_init`; do not hang it on `DEFINE_INIT`. Init each CPU’s deferred pending list and that CPU’s local IRQ deferred nodes at the start of `arch_start_core`, before local `register_irq_handler` can detach those nodes. Init each global IRQ deferred node when its irq space is created. Do not lazy-init those links on install/pend/ISR. `irq_deferred_detach` may `INIT_LIST_HEAD` a local node that is not yet valid, because BSP registration can write another CPU’s still-zeroed local slot before that AP starts. Do not move that local-node birth into `arch_register_fixed_trap`: that helper only walks exception ids for one trap class, and IPI/timer/spurious local slots are registered before or outside it. A zeroed per-CPU `list_entry` is not an empty list: `list_empty` stays `next == head`, and pend/drain must skip a list that fails `list_node_is_valid`. `list_node_is_detached` is the wrong guard for an uninitialized head, because a zeroed node is not self-linked. Early `virt_mm_init` leave is allowed only because that skip exists.
 - [ ] **Lock API correctness**: Use lock APIs correctly (e.g., MCS lock waiter node must be per-acquirer, not shared).
 - [ ] **No self-RPC from the serving thread**: A thread that is the sole consumer of a listen must not synchronously RPC that same listen. Teardown/register work that needs the listen runs on another thread, or the serving thread mutates its own tables locally.
 
@@ -78,6 +82,7 @@ If any section is missing, review is incomplete.
 - [ ] **Wrapper consistency**: If a wrapper holds a reference, constructor must acquire it before publishing; finalizer must release it.
 - [ ] **Last-ref ownership**: Owned resources are freed only on the last ref, or API must handle multiple teardowns safely.
 - [ ] **Ambiguous consume-on-fail APIs**: If a deliver/send primitive returns the same retryable error both when the caller still owns the object and when it has already dropped it, keep a spare ref across the call and classify pre-stage vs post-stage before putting. Do not retry a pointer the primitive may already have released.
+- [ ] **Create already owns the first message ref**: `create_message_with_msg` returns `Message_t` with refcount 1 held by the caller. Do not `ref_get_not_zero` that unpublished pointer just to “hold” it. Drop the creator `Msg_Data_t` ref after create. System deliver: pre-stage failure leaves the message with the caller; after a successful stage, success consumes it and post-stage failure cleans the slot and releases it. Do not put after a post-stage failure.
 - [ ] **Structural isolation**: Before freeing an object, ensure it's detached from traversable structures.
 - [ ] **Recyclable slot ≠ new object**: When the same memory is reused (alloc→unclaim→alloc), do not treat `ref_init(1)` as admission. Use a separate USED/generation gate. If a single owner exclusively mutates the slot while USED, per-slot refcount may be unnecessary; still do not `kfree` the slot if the parent container owns the storage.
 
@@ -96,6 +101,7 @@ If any section is missing, review is incomplete.
 
 - [ ] **Collision safety**: Hash or key collisions cannot cause false positives/negatives.
 - [ ] **Staleness detection**: Stale tokens or generation mismatches invalidate cached entries.
+- [ ] **Invalidate before the write lands**: Dirtying a cached object drops that entry immediately and bumps the generation. A fill that started before the drop must not insert after it.
 - [ ] **Consistency maintenance**: Cache operations keep metadata (occupancy, counts) consistent.
 
 **Key principle**: Cached lookups must be as correct as uncached lookups, even with collisions or concurrent updates.
@@ -108,6 +114,9 @@ If any section is missing, review is incomplete.
 - [ ] **Defensive unlinking**: Before freeing, ensure objects are detached from traversable structures.
 - [ ] **Intent preservation**: Teardown intent is represented in monotonic flags, not overwritable status.
 - [ ] **Completion latch before follow-up wait**: If a successful step still needs another wait (write-back, flush), persist completion before parking. The wait-done path must not re-enter a finished cursor.
+- [ ] **Harvest then notify**: If completing one outstanding I/O immediately submits the next, every dispatch/idle exit that can harvest must still publish the wait and kick. Returning after harvest without that kick leaves the new request un-notified.
+- [ ] **Mask, drain, unmask, recheck**: For a queued device whose interrupt is only a wake hint, suppress the device-visible notify source, drain the software-readable queue, reopen the source, then re-read the queue. Recheck after reopen is the lost-event guard. Do not leave the source suppressed across a wait. The ISR stays ack-and-post; the drain runs on the consumer thread. A controller-line disable bound to the IRQ-request CPU is the wrong mask if the consumer may run elsewhere.
+- [ ] **Keep the continue-predicate when an early return becomes fall-through cleanup**: If a guard used to `if (!valid) return;` and later teardown must still run after that check, the old body stays under `if (valid)`. Pasting the negated return condition around that body skips the live case and runs teardown on the invalid one.
 
 **Key principle**: Teardown should be predictable, safe to call multiple times, and never leave dangling references.
 
@@ -188,6 +197,7 @@ If any section is missing, review is incomplete.
 - [ ] Repo-wide usage checked for any symbol/function you remove (especially
   deprecated wrappers/macros) and public header API is preserved.
 - [ ] Residual risks listed if verification is partial.
+- [ ] **Debug from system state first**: On a crash, hang, or unexpected zero/NULL, scan the full log for trap/fault/panic and whether the test actually finished before chasing the loudest local symptom.
 
 ---
 
@@ -667,8 +677,9 @@ When a new bug pattern appears during review/debug:
 - 2026-11-12: **Recyclable IRQ entry: USED + enable→free owner window:**
   - Pattern: slot memory lives with the parent space; `IRQ_ATTR_USED` CAS admits alloc.
     Owner-exclusive ops from line enable until free; before enable other CPUs may
-    update soft state (migrate). No per-entry refcount; free keeps `irq_handler`.
-    Space keeps transfer-ref + `ops_begin`. `nr_used` inc/dec with USED.
+    update soft state (migrate). No per-entry refcount. Space keeps
+    transfer-ref + `ops_begin`. `nr_used` inc/dec with USED. Claimed global
+    delivery is `irq_notify_isr`.
   - Checklist: §3 (recyclable slot) + §2 (per-CPU ownership).
 
 - 2026-12-03: **Forward known-peer with `ipc_system_deliver_to`, not enqueue:**
@@ -897,3 +908,212 @@ When a new bug pattern appears during review/debug:
     leaves `stop_pending` for the next blocking `ensure`/`wait_ready`.
     Reap unregisters locally only when the caller is the VFS data thread.
   - Checklist: §2 no self-RPC from the serving thread + Pattern Log.
+
+- 2026-12-20: **Cluster-cache fill must not clobber a dirty window:**
+  - Symptom: `SERVER_UT` `fat32::READ_fatut_bytes` mismatched after CREATE/WRITE;
+    disabling cache hits made the suite pass. Trace showed the file read hitting
+    root-directory cluster bytes.
+  - Cause: a dirty window still owned scratch, but a cache hit for another
+    cluster copied over those unwritten bytes and retargeted `clus_off`. The
+    later flush wrote the wrong cluster image.
+  - Fix: while the window is dirty, `window_read` reports a miss and leaves
+    scratch alone; progress flushes first. Dirtying a window drops that cluster
+    immediately; fills insert only if `cache_gen` is unchanged.
+  - Checklist: §1 dirty scratch owns the window + §5 invalidate before the write lands + Pattern Log.
+
+- 2026-12-20: **Used-ring drain cannot treat get_buf NULL as empty:**
+  - Symptom risk: depth >1 harvest that stops on the first NULL can drop
+    remaining completions after a bogus used id skip, wedging the FAT/blk chain.
+  - Cause: `virtqueue_get_buf` returns NULL both for an empty ring and after
+    skipping one out-of-range used slot.
+  - Fix: drain while `used->idx != last_used_idx`, budget-capped; AGAIN continues.
+    Every blk dispatch exit pumps so a harvest-resubmit still kicks after
+    WAIT_IRQ is published.
+  - Checklist: §6 harvest then notify + Pattern Log.
+
+- 2026-12-20: **Queued-device notify mask must reopen and recheck:**
+  - Symptom risk: after suppressing virtio `NO_INTERRUPT` for a drain, leaving
+    the flag set across WAIT_IRQ, or reopening without re-reading `used->idx`,
+    can wedge the blk chain on a completion that never interrupts again.
+  - Cause: the used ring is the event source; the IRQ is only a wake hint.
+    Masking without the unmask/recheck pair recreates a lost-wakeup.
+  - Fix: data thread only writes `avail->flags`; sequence is mask → drain →
+    unmask → recheck. Idle harvest uses the same path and never waits with
+    the flag still set. ISR stays ack + coalesced `IRQ_DONE`.
+  - Checklist: §6 mask, drain, unmask, recheck + Pattern Log.
+
+- 2026-12-21: **CREATE follow-up LOOKUP must refill the backend path:**
+  - Symptom: first user create of `/disk/s2b_wb.txt` returned EIO. Log:
+    `POST_CREATE_LOOKUP` nested result `-ENOENT`.
+  - Cause: CREATE used the mount-relative path in `path2`, then the resume
+    cleared `path2` and LOOKUP sent the absolute VFS path. FAT does not
+    resolve `/disk/...`.
+  - Fix: refill `path2` with `vfs_namespace_lookup_prepare` before
+    `POST_CREATE_LOOKUP`.
+  - Checklist: §1 backend path stays backend-relative + Pattern Log.
+
+- 2026-12-21: **Caller must not read a job the write helper already freed:**
+  - Symptom: kernel page fault in `vfs_fsm_start_rw` immediately after the
+    cached disk write returned.
+  - Cause: `vfs_fsm_write_cached` finished and freed the job on success, then
+    the caller read `j->need_commit`.
+  - Fix: return `VFS_FSM_FALLBACK` only when the job stays live; DONE/PARKED
+    means the caller must not touch `j`.
+  - Checklist: §1 no use after a helper frees the object + Pattern Log.
+
+- 2026-12-21: **IRQ ISR must not reenter this CPU’s gated section:**
+  - Symptom: aarch64 `run_all` occasional hang around `/disk/tests/*` load; CPU stuck in ISR, FSM hang timeout never fired.
+  - Cause: device/timer ISR `kalloc`/`map` while the interrupted kernel thread already held the same per-CPU MCS node or mutated the per-CPU allocator/`Map_Handler`.
+  - Fix: core IRQ notify + per-CPU IRQ reentry gate; defer alloc/send until outermost leave. See `IRQ_NOTIFY_REENTRY.md`.
+  - Review follow-up: deferred deliver is bounded; timer defer membership is a list walk, not “node looks linked”; a one-shot that cannot re-enter the tree goes back on the defer list; virtio-blk bind fails if IRQ claim fails.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-22: **A later symptom is not the root cause if the kernel already faulted:**
+  - Symptom: `brk=0` after boot; investigation chased symbol resolution and x86 argument passing.
+  - Cause: an earlier page fault in `mremap` aborted the rest of startup, so the brk init path never ran.
+  - Fix: treat full-log trap/fault and “did the test finish?” as the first debug gate. Case notes archived from the old root `memory/` folder.
+  - Checklist: §8 debug from system state first + Pattern Log.
+
+- 2026-12-22: **Deferred IRQ leave path must call hooks on the IRQ entry:**
+  - Symptom: timer deferred send needed a named `timer_deliver_deferred` on the leave path, next to device notify’s named pending scan.
+  - Cause: deferred work was owned by modules instead of the IRQ struct that the leave path already walks.
+  - Fix: local and claimed global IRQs register `have_deferred` / `deliver_deferred`; outermost leave only walks those hooks. Device ack stays in the ISR; controller EOI stays in `trap_handler`.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-23: **Deferred drain walks only IRQs that actually pended:**
+  - Symptom: leave scanned every registered deferred IRQ, including idle ones, and retried several rounds because the walk ran with IRQs enabled.
+  - Cause: the deferred list was a registration list; pending lived only in a flag / timer event list, so leave had to ask every hook.
+  - Fix: defer hangs the IRQ on a per-CPU pending list; outermost leave saves local IRQs and drains that list once. Failed or unbound entries stay linked for the next leave.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-23: **Deferred drain must not keep IRQs off across every pending node:**
+  - Symptom: outermost leave saved IRQs for the whole pending-list walk, so x86 user TLB shootdown IPI waited until every deferred send finished.
+  - Cause: irq-off was required for list mutation, then left covering `deliver` as well.
+  - Fix: save IRQs only to move or unlink pending nodes; restore IRQs around each node's deliver. Timer one-shots stay one irq-off batch on the timer node. Nodes that pend during deliver are attempted before leave returns; failed or unbound nodes wait for the next leave.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Claimed global IRQs always deliver through irq_notify_isr:**
+  - Symptom: device claim still registered `irq_notify_isr` on a global entry that already carried notify hooks, and GIC extra kept a per-entry empty handler.
+  - Cause: global delivery still looked like local ISR install. Ordinary global lines are notify sources; extra is a claimed unbound global space, not a second ISR kind.
+  - Fix: drop global `irq_handler`. `trap_handler` calls `irq_notify_isr` for every claimed global id. `register_irq_handler` rejects global ids. Claim writes `irq_attr`. Future LPI / MSI spaces use the same notify path.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Clear may birth a still-zeroed local deferred node; do not hang that birth on fixed-trap registration:**
+  - Symptom: after birth-time local init, aarch64 panicked in `register_irq_handler` with FAR `0x8`.
+  - Cause: BSP `register_irq_handler` writes every CPU’s local slot, including AP slots that are still zeroed. `arch_register_fixed_trap` is the wrong birth site: it only installs one trap class’s exception ids, x86 does not call it from `arch_start_core`, and IPI/timer/spurious local slots are outside that walk. `irq_deferred_cpu_init` still has to init this CPU’s pending list.
+  - Fix: keep pending-list and current-CPU local-node init in `irq_deferred_cpu_init`. `irq_deferred_clear` `INIT_LIST_HEAD`s a node that fails `list_node_is_valid`. Drop the BSP walk that eagerly inited every other CPU’s local nodes.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **`timer_notify_defer` is born in `rendezvos_time_init`; drop the ensure:**
+  - Symptom: timer defer/exist/deliver still called `timer_notify_defer_ensure` after `rendezvos_time_init` already `INIT_LIST_HEAD`ed the list.
+  - Cause: the ready-flag lazy init was left over from before the birth site existed. Timer IRQ and deferred hooks are registered only after that init, so leave cannot drain the list earlier.
+  - Fix: remove `timer_notify_defer_ensure` and `timer_notify_defer_ready`. Hot paths use the list born in `rendezvos_time_init`.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **BSP must birth every CPU’s local deferred nodes before cross-CPU local register:**
+  - Symptom: after birth-time local init, aarch64 panicked in `register_irq_handler` with FAR `0x8`. x86 `run_all` still passed.
+  - Cause: `irq_deferred_cpu_init` inited only the current CPU’s local nodes. aarch64 `arch_register_fixed_trap` then `irq_deferred_clear`s every CPU’s local slot from the BSP, while AP per-CPU memory is still zeroed. x86 `init_syscall` does not register those fixed traps on BSP start.
+  - Fix: BSP `irq_deferred_cpu_init` also `INIT_LIST_HEAD`s every other CPU’s local deferred nodes. AP start still inits that AP’s pending list and its own local nodes.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Deferred IRQ list nodes are inited at birth, not on use:**
+  - Symptom: `irq_deferred_link_init` ran on install, pend, clear, and notify ISR even after `irq_deferred_cpu_init` and space create already owned those nodes.
+  - Cause: lazy valid-repair hid the birth sites. Local nodes belong to per-CPU start; global nodes belong to each irq space create.
+  - Fix: `INIT_LIST_HEAD` local nodes in `irq_deferred_cpu_init` and global nodes in `irq_global_entry_common_init`. Call `irq_deferred_cpu_init` before local `register_irq_handler`. Drop `irq_deferred_link_init`. Clear/pend/ISR assume the node is already valid.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **IRQ notify public surface is bind/ISR plus claim-free hooks:**
+  - Symptom: bind IPI slot init ran as `DEFINE_INIT`; `irq_global_free` called a thin detach and then reset.
+  - Cause: initcall was used for per-CPU IPI bring-up that only needs `smp_ipi_init`. The thin detach only unlinked deferred hooks, which reset already did.
+  - Fix: call `irq_notify_bind_ipi_init` from `arch_start_core`. Keep one free hook and name it `irq_notify_entry_detach` to pair with attach. Keep public bind/ISR, plus attach/detach for `irq_space` claim/free.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Uninitialized circular list is not empty; drain must not walk it:**
+  - Symptom: after dropping lazy pending-list ensure, x86_64 boot reboot-looped around `[ PMM_DATA ]`. `virt_mm_init` / `map` left the IRQ reentry gate and drained a zeroed per-CPU pending list.
+  - Cause: `list_empty` is `next == head`. A zeroed list has `next == NULL`, so drain treated it as non-empty and walked NULL. `list_node_is_detached` is also false on a zeroed node. Init stays in `arch_start_core`, after `virt_mm_init`.
+  - Fix: keep that init placement. Pend and drain skip a list that fails `list_node_is_valid`. Do not redefine `list_empty` to treat NULL as empty. `list_only_one_entry` now requires a valid list so a zeroed head is not reported as singular.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Deferred IRQ pending list is not an irq_space concern:**
+  - Symptom: deferred hook helpers, pending-list drain, and lazy list ensure lived in `irq_space`, whose job is global/local id mapping.
+  - Cause: deferred work was added onto the IRQ entry, then the pending list and drain followed the same file.
+  - Fix: move deferred install/pend/drain into `irq_deferred`. Init each CPU’s pending list once in `arch_start_core` before timer IRQs can defer. Drop unused `irq_deferred_run`.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-23: **Claimed-IRQ dest bind runs on the owner CPU:**
+  - Symptom: remote bind wrote the shared dest while the owner ISR/drain could load it, so dest lifetime needed a cross-core snapshot protocol.
+  - Cause: binder was allowed off the IRQ affinity CPU; dest was treated as a cross-core shared field.
+  - Fix: dest is owner-local. Same-core bind irqsave. Another CPU fills the owner's soft-IPI slot, sends the existing doorbell, and waits until the owner applies bind. Reuse `smp_ipi_register` / `smp_ipi_send`; do not add a second IPI path.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-23: **Each deferred node's send stays irq-off; unbound IRQ is ack-only:**
+  - Symptom: pending-list drain restored IRQs around `deliver`, so same-line ISR send could overlap deferred send; `notify_pending` / `notify_sending` then had to cover bind replay, coalesce, and in-flight send.
+  - Cause: irq-off was treated as a list-mutation window only. Unbound IRQs were recorded even though there was no dest.
+  - Fix: keep each node's take/deliver/send/unlink irq-off and restore IRQs only between nodes. Unbound ISR acks and returns. Coalesce by pending-list membership. Bind stores dest and does not replay. Drop `notify_pending` and `notify_sending`.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **Deferred drain snapshots one pending-list tail:**
+  - Symptom: outermost leave moved pending nodes across stack `work` and `later` lists so a failed deliver would not retry this leave, while a node that pended during an IRQ-on gap still got one attempt before leave returned.
+  - Cause: retrying those IRQ-on arrivals this leave mixed them with failed nodes unless the failed nodes were parked on a side list.
+  - Fix: keep one per-CPU pending list. Snapshot the tail at drain start and deliver only that batch. Failed nodes move to the current tail and land after the snapshot, as do nodes that pend during the drain. Both wait for the next leave.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-24: **irq_notify must not own deferred or ack teardown:**
+  - Symptom: claim/free went through `irq_notify_entry_attach` / `detach`. Attach only installed deferred hooks; detach cleared `ack`, deferred hooks, and dest.
+  - Cause: notify was treated as the claimed-entry lifecycle helper, so it overlapped `irq_deferred` and the device `ack` field.
+  - Fix: `irq_notify` keeps dest bind/send and `irq_notify_clear`. `irq_space` claim installs deferred hooks; free clears deferred, notify, and ack as separate steps.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-25: **Notify helpers take the live bind payload:**
+  - Symptom: `irq_notify.c` internals and `irq_notify_entry_clear` took `struct arch_global_irq *`, so notify code kept reaching through the whole IRQ entry.
+  - Cause: notify lived on the global entry, and the helpers used that entry as their handle.
+  - Fix: bound/send/bind/clear take `struct irq_notify_bind *`. Deferred `ctx` is `&entry->notify`. ISR still finds the entry for ack and deferred pend.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-25: **`irq_register_deferred` looks up the slot before a NULL-deliver clear:**
+  - Symptom: `deliver == NULL` called `irq_deferred_clear` on a still-NULL slot and returned success.
+  - Cause: the clear path ran before local/global lookup.
+  - Fix: resolve the slot first, then clear or install. Global lookup uses the given `cpu_id`, so BSP claim of another CPU’s replica can install hooks.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-26: **Soft-IPI consumer id starts as `IPI_ID_INVALID`; do not add a second ready flag:**
+  - Symptom: `smp_tlb_ipi_id` was an uninitialized static, so BSS made it `0`. Slot `0` is a legal first IPI id, so TLB shootdown needed `smp_tlb_ipi_ready` to tell “not registered” from “registered as 0”. Bind had copied a similar ready flag earlier.
+  - Cause: the doorbell id and a separate ready bit both tried to record whether register had run. Zero is not a sentinel for `ipi_id_t`.
+  - Fix: initialize the consumer id to `IPI_ID_INVALID`. Skip re-register and treat remote work as unavailable while the id is still invalid. Drop the ready flag. Name the per-CPU handshake payload `*_msg` / `*_message`; keep `*_ipi_*` for the doorbell id, handler, and init.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-26: **IPI handshake wait must finish or hang; a timeout that leaves the slot busy is a bug:**
+  - Symptom: `irq_notify_bind_remote` timed out busy/done with a spin cap and returned `-E_REND_AGAIN`. Done timeout did not clear `busy`, so the next remote bind spun on a slot the owner had never released.
+  - Cause: the bind path copied the TLB `busy / request_gen / done_gen` doorbell, then added a private timeout. The handshake cannot recover from a missed IPI by returning early: dest is still unapplied, and leaving `busy` set poisons later binds.
+  - Fix: drop the spin cap. Busy and done waits stay unbounded, like x86 TLB shootdown. `smp_ipi_send` failure still clears `busy`. If the owner never takes the IPI, hanging is the bug to fix separately.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-26: **Bind IPI ready flag is not a hot-path check:**
+  - Symptom: `irq_notify_bind_remote` returned `-E_REND_AGAIN` unless `irq_notify_bind_ipi_ready` was set.
+  - Cause: the ready flag was left over from treating IPI bring-up as something the bind path had to rediscover. Each CPU already inits that slot in `arch_start_core` after `smp_ipi_init`, and BSP registers the handler there.
+  - Fix: drop the ready flag. Remote bind uses the registered IPI id. Init stays idempotent by skipping register once that id is no longer `IPI_ID_INVALID`.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.
+
+- 2026-12-26: **System deliver must not consume the create ref on failure:**
+  - Symptom: timer/notify send took an extra `ref_get_not_zero` on a freshly created `Message_t`, then used `refcount >= 2` to guess whether core had already dropped the message.
+  - Cause: `create_message_with_msg` already returns refcount 1 to the sole owner. `ipc_system_*` staged that pointer and, on post-stage failure, `ref_put` the message, so `AGAIN` meant both "caller still owns" and "core already released".
+  - Fix: failure only clears `send_pending_msg`. Success still consumes the create ref in transfer. Callers put on failure. Create allocation failure drops the extra `Msg_Data` get.
+  - Checklist: §3 Create already owns the first message ref + Pattern Log.
+
+- 2026-12-26: **Do not invert `ipc_system_*` ownership to match caller puts:**
+  - Symptom: after create already owns refcount 1, system deliver was changed so failure left the message with the caller, and `ipc_transfer_message` / `ipc_try_send_msg` were patched to keep that node alive.
+  - Cause: caller-side put-on-fail was treated as the contract. The original contract is the opposite: pre-stage keep, post-stage clean and release.
+  - Fix: restore `ipc.c` / `message.c` / `ipc.h` to that contract. Callers do not put after a staged failure. Retryable deliver keeps a spare ref in `ipc_rpc_deliver_owned`.
+  - Checklist: §3 Ambiguous consume-on-fail APIs + Create already owns the first message ref + Pattern Log.
+
+- 2026-12-26: **Unmap-slot must tear down a live window VA, not a missing one:**
+  - Symptom: `map_handler_unmap_slot` cleared the mapping window only when `map_vaddr[slot]` was 0, and left a held slot mapped after dropping the reentry hold.
+  - Cause: the old early return was `if (!v) return;`. After the function gained enter/leave cleanup, the negated guard was wrapped around the old unmap body.
+  - Fix: tear down the PTE only when `v` is valid. Invalid `handler` / `slot_id` still leave once. A held slot still leaves twice after the window is cleared.
+  - Checklist: §6 Keep the continue-predicate when an early return becomes fall-through cleanup + Pattern Log.
+
+- 2026-12-25: **Deferred hooks stay installed; detach only unlinks:**
+  - Symptom: free and local handler register cleared `deliver` / `ctx` as if deferred were a dest that must be rebound.
+  - Cause: unlink and hook drop were one helper. Claimed notify and timer hooks do not name a server; dest bind already retargets delivery.
+  - Fix: keep hooks until a later register replaces them. NULL `deliver` means no deferred work. Register returns success only when both `deliver` and `ctx` match. `irq_deferred_detach` unlinks and births a zeroed local node.
+  - Checklist: §2 IRQ alloc vs per-CPU IRQ reentry + Pattern Log.

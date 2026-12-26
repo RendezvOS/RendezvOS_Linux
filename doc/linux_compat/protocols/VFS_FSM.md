@@ -47,8 +47,11 @@
 | `LINK` | `KMSG_OP_VFS_LINKAT` | 是（LINK） |
 | `MOUNT` | `KMSG_OP_VFS_MOUNT` | 可选（cover 或 MKDIR_BE） |
 | `GETDENTS` | `KMSG_OP_VFS_GETDENTS64` | 是（READDIR 循环） |
-| `READ` / `WRITE` | `KMSG_OP_VFS_READ` / `WRITE` | 是（缺页时 backend READ/WRITE 分块） |
-| （本地一次性） | `CLOSE` / `FSTAT` / `LSEEK` / `HANDLE_RETAIN` / `UMOUNT` / `BACKEND_REGISTER` | **否** — `RUN`→`REPLY` |
+| `READ` / `WRITE` | `KMSG_OP_VFS_READ` / `WRITE` | 是（READ 缺页；盘 WRITE 的部分页 RMW；超限写穿） |
+| `FSYNC` | `KMSG_OP_VFS_FSYNC` | 是（脏盘页 WRITE，再 FLUSH） |
+| `UMOUNT` | `KMSG_OP_VFS_UMOUNT` | 该 mount 有脏盘页时是；否则本地 unregister |
+| `WB` | 定时器投 inbox，无 client | 是（周期写回） |
+| （本地一次性） | `CLOSE` / `FSTAT` / `LSEEK` / `HANDLE_RETAIN` / `BACKEND_REGISTER` | **否** — `RUN`→`REPLY` |
 
 ### 2.3 续跑 step（仅在 `WAIT_BE*` ↔ `RUN` 时有意义）
 
@@ -57,9 +60,9 @@
 | step | 出站 backend op | 完成后典型动作 |
 |------|-----------------|----------------|
 | `LOOKUP` | `LOOKUP` | 填 inode 绝对路径；symlink → 再 LOOKUP 或 `after_inode`；OPEN+ENOENT → create/mkdir 路径 |
-| `CREATE` | `CREATE` | 可选 namespace commit → `POST_CREATE_LOOKUP` |
+| `CREATE` | `CREATE` | 可选 namespace commit → 按首次 LOOKUP 重填 backend 相对路径 → `POST_CREATE_LOOKUP` |
 | `CREATE_EXISTING` | `LOOKUP` | 已存在可写文件 → `after_inode`；否则 EEXIST |
-| `POST_CREATE_LOOKUP` | `LOOKUP` | → `after_inode`（install / trunc） |
+| `POST_CREATE_LOOKUP` | `LOOKUP` | → `after_inode`（install / trunc）。路径必须是 mount 相对路径 |
 | `MKDIR_BE` | `MKDIR` | commit；OPEN 则重回 LOOKUP；MOUNT 则 cover；否则 REPLY 0 |
 | `TRUNC` | `TRUNCATE` | `open_install` → REPLY |
 | `UNLINK_BE` | `UNLINK` | 可选 unlink commit → REPLY |
@@ -68,6 +71,9 @@
 | `READLINK` | `READLINK` | 拷到用户缓冲 → REPLY |
 | `READDIR` | `READDIR` | 填 getdents64 槽；未满则再 READDIR；满/结束 → REPLY |
 | `IO_RW` | `READ`/`WRITE` | 用户拷贝；还有剩余则下一块；否则 REPLY |
+| `IO_RMW` | `READ` | 把盘上旧页填进缓存，再继续脏写 |
+| `WB_PAGE` | `WRITE` | 一页写回完成；还有脏页则继续，否则 FLUSH 或收尾 |
+| `WB_FLUSH` | `FLUSH` | fsync/umount 回复；周期写回继续下一个脏文件 |
 
 `after_inode`（本地，非 step）：OPEN 上处理 `O_EXCL` / `O_TRUNC`→`TRUNC` / 否则 `open_install`；STAT/CHDIR/FACCESSAT 直接结果；READLINK 可能再 park `READLINK`。
 
@@ -124,6 +130,11 @@
     └─ 需 backend → WAIT IO_RW ──BE_DONE──► 拷贝 / 推进 offset
                                               ├─ 还有剩余 → 再 WAIT IO_RW
                                               └─ 完成 → REPLY
+
+  盘 WRITE（文件将不超过 256 KiB）：
+    部分页且盘上字节未缓存 → WAIT IO_RMW → fill → store_dirty
+    否则直接 store_dirty → REPLY（不等盘）
+    缓存装不下 → 写穿 IO_RW，成功后 discard
 ```
 
 ### 4.3 GETDENTS

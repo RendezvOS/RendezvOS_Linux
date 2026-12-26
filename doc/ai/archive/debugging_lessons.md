@@ -1,3 +1,9 @@
+# 调试方法教训（归档）
+
+> 从仓库根目录 `memory/debugging_lessons.md` 迁入（2026-12-22）。  
+> **Live 规则**已写入 [`CLAUDE.md`](../../../CLAUDE.md) 调试流程，以及 [`AI_CHECKLIST.md`](../AI_CHECKLIST.md) §8。  
+> 本文只保留当时的 brk / page fault 案例，不再当开工入口。
+
 ---
 name: debugging_lessons
 description: 调试方法教训 - 综合分析和系统状态优先

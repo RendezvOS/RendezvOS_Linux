@@ -76,6 +76,8 @@ void vfs_fsm_job_free(vfs_fsm_job_t *j)
         ipc_rpc_nest_tx_clear(&j->nest);
         if (j->chunk && a && a->m_free)
                 a->m_free(a, j->chunk);
+        if (j->pagebuf && a && a->m_free)
+                a->m_free(a, j->pagebuf);
         if (a && a->m_free)
                 a->m_free(a, j);
 }
@@ -166,13 +168,17 @@ void vfs_fsm_finish(vfs_fsm_job_t *j, i64 result)
         vfs_fsm_jobs_del(j);
         vfs_fsm_job_free(j);
 
+        /* Periodic writeback has no client. An empty reply is not a failure. */
+        if (!reply[0]) {
+                return;
+        }
         if (!ipc_rpc_reply_to_caller(vfs_fsm_service_id,
                                      KMSG_OP_VFS_RESP,
                                      VFS_KMSG_FMT_RESP,
                                      reply,
                                      result)) {
                 pr_error("[VFS] client reply failed port='%s' result=%lld\n",
-                         reply[0] ? reply : "(empty)",
+                         reply,
                          (long long)result);
         }
 }
@@ -247,6 +253,9 @@ error_t vfs_fsm_issue_be(vfs_fsm_job_t *j, vfs_backend_op_t op,
                 req.ino = &j->ino;
                 req.size_arg = 0;
                 break;
+        case VFS_BACKEND_OP_FLUSH:
+                req.ino = &j->ino;
+                break;
         case VFS_BACKEND_OP_READLINK:
                 req.path = j->path;
                 req.readlink_buf = j->path2;
@@ -280,6 +289,31 @@ error_t vfs_fsm_issue_rw(vfs_fsm_job_t *j, vfs_inode_t *ino, u64 offset)
         }
         vfs_fsm_job_set_port(j, ino->backend_port);
         return vfs_fsm_nest_with_req(j, &req, VFS_STEP_IO_RW);
+}
+
+error_t vfs_fsm_issue_io(vfs_fsm_job_t *j, vfs_inode_t *ino, vfs_backend_op_t op,
+                         u64 offset, u64 len, void *buf, vfs_fsm_step_t step)
+{
+        vfs_backend_req_t req;
+
+        if (!j || !ino || !ino->backend_port || !buf)
+                return -E_IN_PARAM;
+
+        memset(&req, 0, sizeof(req));
+        req.port = ino->backend_port;
+        req.ino = ino;
+        req.offset = offset;
+        req.len = len;
+        req.op = op;
+        if (op == VFS_BACKEND_OP_READ) {
+                req.buf = buf;
+        } else if (op == VFS_BACKEND_OP_WRITE) {
+                req.wbuf = buf;
+        } else {
+                return -E_IN_PARAM;
+        }
+        vfs_fsm_job_set_port(j, ino->backend_port);
+        return vfs_fsm_nest_with_req(j, &req, step);
 }
 
 vfs_fsm_disp_t vfs_fsm_park_or_eio(vfs_fsm_job_t *j, vfs_backend_op_t op,
@@ -324,6 +358,12 @@ void vfs_fsm_resume(vfs_fsm_job_t *j, i64 nested_result)
 
         if (j->kind == VFS_KIND_READ || j->kind == VFS_KIND_WRITE) {
                 vfs_fsm_resume_rw(j, nested_result);
+                return;
+        }
+        if (j->step == VFS_STEP_WB_PAGE || j->step == VFS_STEP_WB_FLUSH
+            || j->kind == VFS_KIND_FSYNC || j->kind == VFS_KIND_UMOUNT
+            || j->kind == VFS_KIND_WB) {
+                vfs_fsm_resume_wb(j, nested_result);
                 return;
         }
         if (j->kind == VFS_KIND_GETDENTS) {

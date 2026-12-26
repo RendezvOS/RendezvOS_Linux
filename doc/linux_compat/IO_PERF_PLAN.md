@@ -1,6 +1,6 @@
 # IO_PERF_PLAN — 盘 I/O 流水线、Page Cache、预取与 Swap
 
-状态：**S2 已实施并过门**（2026-12-19 维护者双架构四 boot 全过）；**S1 经二次盘点重切为 S1a/S1b/S1c（§1.2），未动代码**；S3 落点由 VFS readahead 改为 fat32 簇缓存（§3）。开案 2026-12-19。
+状态：**S2 / S2b / S1a / S1b / S3 / S1c 已落地**（S2b 2026-12-21 双架构门）；S4 swap 冻结。S1 切法见 §1.2；S3 落点为 fat32 簇缓存（§3）；S2b 写回见 §2.3。开案 2026-12-19。
 动机：用户观察到外置测例明显慢于内嵌版本；瓶颈在盘路径。本 plan 给出四阶段设计与实施顺序。
 前置阅读：[`archive/DISK_FAT32_PLAN.md`](archive/DISK_FAT32_PLAN.md)、[`protocols/FSM_SERVER.md`](protocols/FSM_SERVER.md)（§0 铁律）、[`MM_AND_COW.md`](MM_AND_COW.md)。
 
@@ -16,24 +16,28 @@
   → kick → IRQ → ISR(ack+post) → blk harvest → nest 回复 → fat32 续跑 → VFS → 用户
 ```
 
-一次 4KiB 簇 = **8 个 512B 请求**（blk `bounce` 仅 512B，`vfs_backend_blkdev.c:438`），
-每请求一次 kick/IRQ/收割往返；深度 1（`virtio_blk.c:36` `inflight` latch）。
-即延迟 ≈ 8×(提交+设备+中断投递) + 4 级消息往返。这是测例慢的主因。
+一次 4KiB 簇曾经 = **8 个 512B 请求**（blk bounce 仅 512B），每请求一次
+kick/IRQ/收割往返；深度 1。即延迟 ≈ 8×(提交+设备+中断投递) + 4 级消息往返。
+这是开案时测例慢的主因。**2026-12-20 落地后**：对齐段一笔最多 8 扇区（4 KiB）
+直达上层内核缓冲；深度 K=8；fat32 64 簇 LRU + 链上预取 W=4。S1c：数据线程 mask → drain → unmask → 复查 `used->idx`。
 
 ### 0.2 已有的"缓存"家底
 
 | 层 | 已有 | 缺 |
 |----|------|----|
-| VFS | `servers/vfs/vfs_page_cache.c`（1034 行）：path 键、page_slice、active/inactive LRU、逐出、单文件上限 256KiB；exec 走 `clone_inode`（首次 exec 后二进制页常驻）；read 路径 **hit-only** 探测（`vfs_fsm_io.c:123` `try_read_inode`）；WRITE/UNLINK/RENAME 处 `drop` | **盘文件 read miss 不回填**：`vfs_pcache_fill_slice_from_backend` 是同步 RPC 循环（`vfs_page_cache.c:454`），只在 exec/kern_load 阻塞上下文可用，FSM read 路径不敢用 |
-| fat32 | FAT 表整表镜像 `fat_cache`（`fat32_rofs.c:45`，链查找零 I/O）；单扇区窗口游标 `sec_nr` | 目录簇/数据簇无缓存，LOOKUP/readdir 每次真读盘 |
-| blk | 512B bounce 复用 | 无扇区缓存；单缓冲限制深度 |
-| virtio | vq 层多描述符天然可用（`virtqueue_add` per-desc cookie、`num_free` 记账） | `inflight` 深度 1 是我们自己加的保守闩；**无 EVENT_IDX / 任何通知抑制**（全树 grep 无） |
+| VFS | path 键 page cache；exec 走 `clone_inode`；read 入口仍 hit-only 探测，**S2 已在 READ 回复上 fill-on-reply**；**S2b 盘 WRITE 进脏页，fsync / 周期写回 / umount 再 nest FAT WRITE+FLUSH** | 同步 `fill_slice_from_backend` 仍只许阻塞上下文；VFS 逐出仍是整文件条目销毁；脏盘页在写回前不逐出 |
+| fat32 | FAT 表整表镜像 `fat_cache`（链查找零 I/O）；**S3：每实例 64 簇 LRU**，目录簇与数据簇同一键空间；链上预取 W=4 | 簇缓存 `shrink(nr)` 尚未接到 S4 回收协调者 |
+| blk | 对齐整扇区（含多扇区）直达 DMA；残段/RMW 用 per-slot 512B bounce；深度 K=8 | 无扇区缓存 |
+| virtio | vq 层多描述符；`inflight_n` 计数，上限 `VIRTIO_BLK_DEPTH_MAX`；**S1c 动态 `NO_INTERRUPT`** | 无 EVENT_IDX（legacy 布局，且与 `NO_INTERRUPT` 互斥） |
 
-结论：用户记忆无误——VFS page cache 确实"有搞"，且骨架比想象完整；缺的是**盘文件路径的 FSM 安全回填**，以及块层的吞吐形态。FSM 模型不仅不阻碍，反而正好是 miss-fill 的正确载体（回填天然发生在"下级回复消息"的 dispatch 里）。
+结论：VFS page cache 的骨架本来就在；**S2 已补上盘文件路径的 FSM 安全回填**。
+**S1a/S1b/S3/S1c 已落地**（2026-12-20 双架构）。FSM 模型不仅不阻碍，
+反而正好是 miss-fill 的正确载体（回填天然发生在"下级回复消息"的 dispatch 里）。
 
 ### 0.3 二次盘点新增事实（2026-12-19，逐条对着代码核过）
 
-这一节推翻了 §1.2 原稿的切法，先摆事实再改设计。
+这一节推翻了 §1.2 原稿的切法，先摆事实再改设计。下列行号与「并发度处处为 1」
+描述的是 **S1a 之前** 的代码；落地后的形态见 §0.1 / §0.2。
 
 1. **整条链自上而下并发度都是 1，而且最上面的槽位最紧。**
    VFS 用**单个全局**"正在等下级"槽位 `vfs_fsm_running`（`vfs_fsm_core.c:19`；置/清在
@@ -89,33 +93,34 @@ Linux NAPI 本体：硬中断只做最小 ack → 关该设备中断 → 预算�
 故一刀拆三刀，各自独立过门、独立可回退。全部落在 `linux_layer/virtio/` + `servers/blkdev/`，
 **不需要向 core 提任何案**。
 
-#### S1a — 多扇区：去掉 blk 内部那 8 次串行往返（**下一刀**）
+#### S1a — 多扇区：去掉 blk 内部那 8 次串行往返（**✅ 2026-12-20**）
 
-改动面只有一个函数：`servers/blkdev/vfs_backend_blkdev.c` 的 `blk_submit_segment()`。
+改动面在 `servers/blkdev/vfs_backend_blkdev.c`：提交在 `blk_submit_segment()`，
+收割在 `blk_advance_after_dma()`。只改提交、不改收割会把 4 KiB 当成 bounce 残段来拷。
 
-1. `j->chunk` 不再钳在一个扇区内（现码 `:368-376`）。起点吸到扇区边界后
-   `j->chunk = min(rounddown(j->len - j->done, 512), b->max_sectors * 512)`；
+1. `j->chunk` 不再钳在一个扇区内。起点已在扇区边界、且剩余不少于一扇区时
+   `j->chunk = min(rounddown(j->len - j->done, 512), max_sectors * 512)`；
    不足一扇区的残段（首/尾）继续走**现有** bounce 单扇区路径。
-2. 提交时 `nsectors = j->chunk / 512`（现码 `:393` 硬编码 `1`）。驱动与 vq 层零改动
-   （`lens[1] = nsectors * 512`，`virtio_blk.c:148`）。
+2. 提交时 `nsectors = j->chunk / 512`（现码硬编码 `1`）。驱动与 vq 层零改动
+   （`lens[1] = nsectors * 512`）。
 3. 整扇区段直接用上层给的内核缓冲做 DMA，只有 RMW / 首尾残段用 bounce。
    ⚠️ 这条把"DMA 目的必须是内核常驻 VA"从**隐含**变成**显式不变量**：blk 收到的
-   一直是 server 侧内核缓冲（不是用户 VA，CLAUDE.md §3.5），改完要把这句写进注释，
-   否则将来有人把用户 VA 递下来就是内核态 #PF。
-4. `b->max_sectors` 保守取 8（= 4 KiB，当前唯一的实际作业粒度：一个簇，
-   `vfs_backend_fat32.c:434-436` `blk_len = bpc`）。**不做 scatter-gather 多描述符**——
-   簇缓冲本身连续，`addrs[1]` 单段够用。
-5. `blk_advance_after_dma()` 的 RMW 第二笔（`:279-284`）与第一笔**共用** `b->bounce`，
-   那里硬编码的 `1` **不动**（残段本来就单扇区；把它也改成 `chunk/512` 会打穿
-   共用 bounce 的尺寸假设）。
+   一直是 server 侧内核缓冲（不是用户 VA，CLAUDE.md §3.5），改完要把这句写进注释。
+   多扇区目标还须物理连续：`kmalloc` 在 `>2048` 时走整页路径，FAT 4 KiB `scratch`
+   满足；SERVER_UT 若测 4 KiB 读写，缓冲也必须 ≥2048 且按整页拿到，不能再用 512 B slot。
+4. `max_sectors` 保守取 8（= 4 KiB）。当前 FAT 作业常见粒度是一簇；若 BPB 给出
+   更大簇，一簇仍可拆成多笔 4 KiB，正确性不变。**不做 scatter-gather 多描述符**。
+5. `blk_advance_after_dma()`：对齐整扇区（含多扇区，`in_sec==0 && chunk` 为 512 的倍数）
+   视为直达 DMA，禁止再从 bounce 回拷。只有残段读才 `memcpy` bounce。
+   RMW 第二笔与第一笔**共用** `b->bounce`，那里硬编码的 `nsectors=1` **不动**。
 
-**不改**：深度、kick 次数、收割、通知抑制、超时界。S1a 之后每次作业仍是
-"一次 submit → 发布 WAIT_IRQ → 一次 kick → 一次收割"，只是那一笔搬 4 KiB 而不是 512 B。
+**不改**：深度、kick 次数、通知抑制、超时界。S1a 之后每次作业仍是
+"一次 submit → 发布 WAIT_IRQ → 一次 kick → 一次收割"，只是对齐段一笔可搬到 4 KiB。
 
 风险面很小但要点名：`lens[1] = nsectors * 512` 是 u32 乘，把 `nsectors` 锁进
 `b->max_sectors` 即无溢出；超时路径仍按现有"不释放 req、不清闩"（`virtio_blk.c:252-263`）。
 
-#### S1b — 深度 K：把 `b->active` 单槽换成 K 个 per-job 槽
+#### S1b — 深度 K：把 `b->active` 单槽换成 K 个 per-job 槽（**✅ 2026-12-20**）
 
 **先摆明收益条件**：这一刀只在"确实有并发请求要发"时有效 ⇒ 它的消费者是 **S3/S4**，
 不是今天的读路径。内容（原稿 2/3/4/6 条落在这里）：
@@ -143,7 +148,7 @@ drain 把"跳过一条"读成"空了"就会**静默丢弃剩余全部完成**，
 fat32 等不到回复 → 全链楔死（CLAUDE.md §2.4 事实 3 的形状，且现场只会长在"IPC 挂了"上）。
 预算 K 用尽时只许停在当前 `last_used_idx`，**不许**把游标对齐到 `used->idx`。
 
-#### S1c — 通知抑制：动态 `NO_INTERRUPT`，**不用 EVENT_IDX**
+#### S1c — 通知抑制：动态 `NO_INTERRUPT`，**不用 EVENT_IDX**（**✅ 2026-12-20**）
 
 **为什么不用 EVENT_IDX**（原稿第 5 条被推翻，三个硬理由）：
 
@@ -158,6 +163,12 @@ fat32 等不到回复 → 全链楔死（CLAUDE.md §2.4 事实 3 的形状，�
 
 **落地形状**（与 Linux 的 mask → drain → unmask → 复查 完全同构）：
 
+「关掉对应中断源」在 virtio 上**不是**去 mask IOAPIC/GIC 线，而是写设备自己的
+`avail->flags |= NO_INTERRUPT`：设备完成 used 之后不再抬中断。事件真源仍是
+used ring，所以屏蔽期间完成不会丢，只是不再打扰 CPU。core 的 `irq_disable`
+是控制器线开关，且 `local_irq_id` 绑定申请 IRQ 的那颗 CPU；blk 数据线程未必
+跑在那颗 CPU 上，S1c 不走这条，也无须改 `core/`。
+
 1. IRQ_DONE dispatch 入口：`vq->avail->flags |= NO_INTERRUPT; virtio_wmb();`
    ——**先屏蔽再排空**，否则排空期间的完成又各打一条中断。
 2. drain（S1b 那条 `last_used_idx != used->idx` 循环，带预算 K），逐个按 cookie 认领 job → 回 fat32。
@@ -166,6 +177,10 @@ fat32 等不到回复 → 全链楔死（CLAUDE.md §2.4 事实 3 的形状，�
 4. 现存的 `NO_INTERRUPT` 是**写一次**的：create 置位（`virtio_vq.c:95`）、arm 清零
    （`virtio_device.c:122`）后常开 ⇒ 改成运行期反复读写后，`avail->flags` 是设备可见内存，
    **只允许 blk 数据线程写**（它是该状态唯一推进者，§2.5 ②），ISR 绝不碰。
+
+ISR 与数据线程之间的窗口（ack 之后、数据线程尚未 mask）仍可能再进几次中断。
+现网已经用 `irq_posted` CAS 把多次 IRQ 收成至多一条 `IRQ_DONE`，inbox 不会被灌满。
+S1c 要省的是 **CPU 反复进 ISR 做 ack**，不是再发明一套 ISR 内连收。
 
 收益条件同 S1b：深度 1 时每笔一次中断，抑制不掉任何东西 ⇒ **S1c 必须排在 S1b 后**。
 轮询兜底保留（`blk_idle → blk_try_harvest` + `blk STALL`，`:594-606`）——它不是防御式冗余，
@@ -184,19 +199,20 @@ fat32 等不到回复 → 全链楔死（CLAUDE.md §2.4 事实 3 的形状，�
 
 ### 1.3 验证
 
-- **S1a**：唯一可观测收益是 `/disk/tests` 墙钟下降，所以**前后墙钟对比就是它的验收**；
-  `run_all` pass 不回退 + 双架构。**必须配非对齐读测例**（`offset % 512 != 0` 的 read：
-  head 残段 + 对齐中段 + tail 残段）——非对齐那半才是 S1a 的真实回归面。
-  现有 payload 是否已覆盖非对齐读要在实施时确认（测例在外部 payload，本仓看不到）。
-- **S1b**：`SERVER_UT=1` blk 组加"两笔同时在飞 + 批量收割"断言。
+- **S1a**：正确性门是 `run_all` pass 不回退 + 双架构 + SERVER_UT 非对齐读。
+  墙钟对比本批**未做**（payload 测例未改）。非对齐读落在 `servers/blkdev/tests`：
+  `off+100` 长 2000，覆盖 head 残段 + 对齐中段 + tail 残段。
+- **S1b**：`SERVER_UT=1` blk 组 `INFLIGHT2_peak`：绕开同步 RPC，直投两条 READ，断言
+  `peak_inflight >= 2`。
   ⚠️ 修正原稿一处**高估**：`servers/vfs/tests/test_msgs.c:152` 的
   `test_order_pending_reads` 走 harness 同步 RPC（`servers/ut/harness.c:130-153`
   → `ipc_rpc_call_named_va` 会等回复），两笔实际是**串行**的，根本没有并发在飞，
   所以它并没有为深度 K"铺路"。要断言并发，得绕开 RPC 直接往 blk 数据线程 inbox
   投两条请求（SERVER_UT 里已有直投形态的先例）。
 - **S1c**：测例断言不了"少了几次中断"——只能数打印密度或读 QEMU 侧统计。
-  把它定性成**行为等价 + 无回退**门（`LOG=true` 下 blk 相关打印密度作旁证），
-  收益单独测。
+  把它定性成**行为等价 + 无回退**门。2026-12-20 过门：双架构 `run_all` 53/0，
+  SERVER_UT 116/0；`READ4K_unsuppress` / `INFLIGHT2_unsuppress` 断言 I/O 结束后
+  `NO_INTERRUPT` 已清。IRQ 条数与墙钟收益单独测，本批未做。
 - 三刀**各自独立过门、独立回退**，不与另两刀捆绑。
 
 风险：深度 K 后 `submit while in flight` 这条保护网（`virtio_blk.c:128-131`）退化成
@@ -239,7 +255,7 @@ blk 数据线程优先级 / ISR 移交预分配消息（禁 kalloc），而非 d
 
 ---
 
-## 2. S2 — Page Cache 收尾（盘文件回填）— ✅ 已过门（2026-12-20）
+## 2. S2 — Page Cache 收尾（盘文件回填）— ✅ 已过门（2026-12-20）；S2b 写回 ✅ 2026-12-21
 
 ### 2.1 实现：fill-on-reply，零新增等待
 
@@ -248,7 +264,7 @@ blk 数据线程优先级 / ISR 移交预分配消息（禁 kalloc），而非 d
 
 - **页吸附请求**：读路径 chunk_len 三处统一走 `vfs_fsm_rw_chunk_len()`
   （`vfs_fsm_io.c`）：READ 每轮 ≤ 一页且吸到所在页页尾（冷 miss 轮因此
-  整页完成 → 可回填）；WRITE 不变（write-around）。吸附后 n 可能大于用户
+  整页完成 → 可回填）；WRITE 的盘路径见 §2.3。吸附后 n 可能大于用户
   剩余需求 ⇒ 命中轮与 resume 侧都必须 `store = min(n, remaining)` 才写用户
   缓冲（**用户缓冲安全红线**：扩展字节永不进用户空间），offset/total 按
   store 推进，完整 n 在 offset 推进前交 `vfs_page_cache_fill_inode()`。
@@ -270,20 +286,40 @@ blk 数据线程优先级 / ISR 移交预分配消息（禁 kalloc），而非 d
 
 | 事件 | 动作 | 现状（实施时已核对） |
 |------|------|------|
-| WRITE（含 fat 盘文件） | drop 整文件 | ✅ `vfs_fsm_io.c` resume WRITE 分支 `vfs_page_cache_drop` |
-| TRUNC | drop | ✅ `vfs_fsm_path.c:581-582`（同处 `ino.size=0`） |
-| UNLINK / RENAME / 目录变更 | drop | ✅ `namespace.c:814` / `1067-1068` |
-| umount / remount | 全量 reset | ✅ `namespace.c:406` `vfs_page_cache_reset` |
+| 盘 WRITE（≤256 KiB） | 脏页留下；部分页先 nest READ（`IO_RMW`） | ✅ `vfs_fsm_io.c` `vfs_fsm_write_cached` |
+| 盘 WRITE 超 256 KiB，或缓存装不下 | 写穿后 `discard` | ✅ 同文件 write-through 分支 |
+| ramfs WRITE | 后端落盘后 `sync_write` | ✅ 既有路径 |
+| TRUNC | `discard` | ✅ `vfs_fsm_path.c`（同处 `ino.size=0`） |
+| UNLINK | `discard`（盘文件不走 namespace commit） | ✅ `UNLINK_BE` 成功后 `vfs_page_cache_discard` |
+| RENAME | 先写回脏页，再后端 rename；namespace commit 仍 `drop` | ✅ `vfs_fsm_wb.c`；FAT `RENAME` 仍 `ENOSYS` |
+| fsync / 周期写回 / umount | nest FAT WRITE，再 FLUSH；干净页可留 | ✅ `vfs_fsm_wb.c` |
+| umount / remount 之后 | 全量 reset | ✅ `namespace.c` `vfs_page_cache_reset` |
 | fat32 内部元数据写（FAT 表/目录项） | 不影响 VFS 数据页键空间（path 键） | — |
 
-已知小坑（与改动前持平，非回归）：WRITE 不刷新在开 handle 的 `ino.size`
-（全树仅 TRUNC 写它），`try_read_inode` 若拿陈旧 size 会少读——回填入口
-自身用同一 size 做钳制，行为与既有读路径一致，一致性真源仍是 path 键
-drop。写回缓存留 S2b，暂不排期。
+盘文件 WRITE 之后，脏缓存的 size/storage 覆盖 LOOKUP/fstat/在开 handle。
+否则 reopen 会按盘上旧 size 重建缓存，丢掉尚未写回的字节。
+
+### 2.3 S2b — 盘页缓存写回（FSM，数据线程不睡）
+
+写回的所有者是 VFS page cache。盘路径仍是 VFS → fat32 → blk；VFS 不碰 virtio。
+ramfs 仍即时落存储；cpio overlay 仍 `FLUSH_DROP`。`close` 不代替 `fsync`。
+
+- 小于等于 256 KiB 的盘 WRITE：缺页且盘上已有字节时，nest 一页 READ 进
+  `pagebuf`，`fill_inode` 后再 `store_dirty`。整页覆盖或写在 EOF 及之后可直接
+  分配零页。`write` 在脏页入缓存后返回，不等盘。
+- 周期写回：一次性 `rendezvos_timer_event` 投 VFS 数据线程 inbox（token
+  `VFSWB`，2 s），到期再武装。定时器只投消息。数据线程不持 port、不等定时器。
+- `fsync`/`fdatasync`：用户线程等该文件脏页写完并 FLUSH 该 backend。
+- umount：先写回该 mount 下脏页，再 `vfs_mount_unregister`。
+- 写回 job 用 `wb_link` 排队，不复用 FSM 的 `next`。全局同时只有一个写回
+  所有者。嵌套完成仍走 `VFS_MSG_BE_DONE`。
+- 回收脏文件页之前必须先写回；回收协调者本身不是这一刀。
+- 测例：`/disk/tests/fsync` 在 fsync 前靠缓存读回，fsync 后再 reopen 看到同一
+  字节；失败时进程退出码非 0。
 
 ---
 
-## 3. S3 — 预取：落点从 VFS readahead 改到 **fat32 簇缓存 + 链上预取**
+## 3. S3 — 预取：落点从 VFS readahead 改到 **fat32 簇缓存 + 链上预取**（**✅ 2026-12-20**）
 
 ### 3.1 为什么不放在 VFS（原稿落点被推翻的理由）
 
@@ -328,6 +364,10 @@ drop。写回缓存留 S2b，暂不排期。
 - **正确性红线**：这是**只读**缓存，任何时刻整体丢弃都是安全的；写路径必须先逐出再写，
   永不允许"写盘后仍从缓存读到旧簇"。这条一旦破，表现是 FAT 元数据/文件内容随机回退，
   极难从现场反推。
+- **落地时补上的三条**（缺一条就会在 CREATE/WRITE 后读到目录字节或丢掉脏窗口）：
+  ① 窗口已 dirty 时 `window_read` 不得用缓存填另一簇（否则覆盖未刷盘的 scratch 并改掉 `clus_off`）；
+  ② 窗口一旦 dirty 立刻逐出该簇并 bump `cache_gen`，需求读完成时只在 gen 未变时插入；
+  ③ 预取作业不回复 caller，stop 须等 `jobs` 排空再拆 scratch。
 
 ### 3.3 依赖与代价
 
@@ -398,9 +438,9 @@ vm"）。v0 不回避汇聚，只把它收敛在**协调层**，各模块接口�
 低水位 / 分配失败 → reaper kthread（唯一回收协调者）
   ├─ 0. fat32 簇缓存 shrink：逐最久未用的簇。它是**纯冗余副本**（盘上就是权威），
   │     丢了只是 refault 一次 ⇒ 最该先丢。S3 落地后才存在（§3.3）
-  ├─ 1. vfs_page_cache shrink：逐 clean 文件页。write-around 下缓存页落盘
-  │     即同步，drop 即可（ramfs 脏页先 flush_backing）；用既有
-  │     active/inactive 双链表 LRU
+  ├─ 1. vfs_page_cache shrink：逐 clean 文件页。S2b 之后盘脏页必须先由
+  │     VFS 写回 job 落盘，再 drop（ramfs 脏页仍先 flush_backing）；用既有
+  │     active/inactive 双链表 LRU。回收协调者仍未接上
   └─ 2. swap-out：之后才动 private 匿名页 → raw slot → shootdown → 撤映射
 ```
 
@@ -424,16 +464,19 @@ vm"）。v0 不回避汇聚，只把它收敛在**协调层**，各模块接口�
 | 序 | 项 | 依赖 | 状态 |
 |----|----|------|------|
 | S2 | page cache 盘文件 fill-on-reply | 独立于 S1 | ✅ 2026-12-20 双架构门 |
-| S1 | 块层流水线（多扇区+深度K+drain+EVENT_IDX） | 无（纯兼容层） | 设计定案（§1.4）；下一刀 |
-| S3 | 预取 | S1 | 未开工 |
-| S4 | swap 原型 | S1（写回路径性能）+ §4.3 确认 + §4.4/§4.5 边界 | 设计冻结 |
+| S2b | 盘 page cache 写回 + fsync | S2 | ✅ 2026-12-21 双架构门 |
+| S1a | 多扇区：对齐段一笔最多 4 KiB，去掉 blk 内部 8×512 B 串行往返 | 无 | ✅ 2026-12-20 双架构门 |
+| S1b | 深度 K + drain + per-job hang handle | 消费者在 S3/S4 | ✅ 2026-12-20 双架构门 |
+| S3 | fat32 簇缓存 + 链上预取（含目录簇） | **S1b** | ✅ 2026-12-20 双架构门 |
+| **S1c** | 通知抑制（动态 `NO_INTERRUPT`，不用 EVENT_IDX） | **S1b**（建议紧随 S3） | ✅ 2026-12-20 双架构门 |
+| S4 | swap 原型 | S1 + §4.3 确认 + §4.4/§4.5 边界 | 设计冻结 |
 
 排序逻辑（为什么 S1 被拆成三刀、为什么 S3 插在中间）：**先付得起的钱，再铺消费者**。
-S1a 是今天每条读写路径都在付的成本、且不需要任何前置 ⇒ 第一刀。深度 K 单独上没有任何
+S1a 是每条读写路径都在付的成本、且不需要任何前置 ⇒ 第一刀。深度 K 单独上当时没有
 消费者（§0.3 事实 1：链上并发度处处为 1），它的意义是给 S3 的预取窗口让路 ⇒ 所以
-"S1b → S3" 成对推进，而不是"S1 全做完再想预取"。S1c 抑制的是中断条数，深度 1 下无东西
-可抑制 ⇒ 排最后，且它的收益只能在 S3 制造出并发之后才被观测到。
+"S1b → S3" 成对推进。S1a/S1b/S3/S1c 已于 2026-12-20 落地。S1c 抑制的是中断条数，
+收益要在 S3 制造出并发之后才看得到；过门按行为等价，不把 IRQ 计数当 pass/fail。
 
 用户定优先级不变：**先 FS 这块多尝试**；2026-12-19 已改序为 S2 先行并已落地。
-S4 仍冻结在 §4.3 两个 core 问题答复之后。每刀独立过验证门
+S2b 写回已于 2026-12-21 双架构过门。S4 仍冻结，等维护者确认 core 语义。每刀独立过验证门
 （`run_all` pass 数 + `SERVER_UT` + 双架构配对）再进下一刀；本 plan 任何阶段不动 `core/`。

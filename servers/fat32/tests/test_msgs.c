@@ -236,6 +236,38 @@ static void test_read_dir_eisdir(void)
         mark(servers_ut_expect_eq(S, "READ_eisdir", r, -LINUX_EISDIR));
 }
 
+static void test_read_manifest_twice(void)
+{
+        vfs_inode_t ino;
+        u8 a[64];
+        u8 b[64];
+        i64 ra, rb;
+
+        if (fat_lookup("/tests/manifest", &ino) < 0) {
+                mark(servers_ut_expect_eq(S, "READ2_lookup", -1, 0));
+                return;
+        }
+        memset(a, 0, sizeof(a));
+        memset(b, 0, sizeof(b));
+        ra = servers_ut_rpc(VFS_BACKEND_PORT_FAT32, FAT_MSG_READ, "pqqp", &ino,
+                            (u64)0, (u64)sizeof(a), (void *)a);
+        rb = servers_ut_rpc(VFS_BACKEND_PORT_FAT32, FAT_MSG_READ, "pqqp", &ino,
+                            (u64)0, (u64)sizeof(b), (void *)b);
+        mark(servers_ut_expect_ge(S, "READ2_a", ra, 1));
+        mark(servers_ut_expect_eq(S, "READ2_b", rb, ra));
+        {
+                bool same = ra > 0;
+                i64 i;
+
+                for (i = 0; same && i < ra; i++) {
+                        if (a[i] != b[i])
+                                same = false;
+                }
+                mark(servers_ut_expect_true(S, "READ2_same", same,
+                                            "second read diverged"));
+        }
+}
+
 static void test_blk_done_spurious(void)
 {
         error_t e;
@@ -269,6 +301,7 @@ int servers_ut_fat32_run(void)
         test_readdir_root();
         test_readdir_tests();
         test_read_manifest();
+        test_read_manifest_twice();
         test_read_dir_eisdir();
         test_write_roundtrip();
         test_mkdir_roundtrip();

@@ -404,6 +404,9 @@ vfs_fsm_disp_t vfs_fsm_start_path(vfs_fsm_job_t *j)
         }
 
         if (j->kind == VFS_KIND_RENAME) {
+                if (vfs_fsm_rename_needs_wb(j)) {
+                        return vfs_fsm_start_rename_wb(j);
+                }
                 return vfs_fsm_start_twopath(j,
                                                vfs_namespace_rename_prepare,
                                                VFS_BACKEND_OP_RENAME,
@@ -489,6 +492,7 @@ void vfs_fsm_resume_path(vfs_fsm_job_t *j,
                  * absolute path on the inode (getdents/openat rely on it).
                  */
                 vfs_inode_fill_path(&j->ino, j->path);
+                vfs_page_cache_sync_inode(&j->ino);
                 follow = vfs_fsm_try_follow_symlink(j);
                 if (follow < 0) {
                         vfs_fsm_finish(j, follow);
@@ -507,6 +511,7 @@ void vfs_fsm_resume_path(vfs_fsm_job_t *j,
                         return;
                 }
                 vfs_inode_fill_path(&j->ino, j->path);
+                vfs_page_cache_sync_inode(&j->ino);
                 if (!j->ino.writable) {
                         vfs_fsm_finish(j, -LINUX_EEXIST);
                         return;
@@ -527,7 +532,35 @@ void vfs_fsm_resume_path(vfs_fsm_job_t *j,
                                 return;
                         }
                 }
-                j->path2[0] = '\0';
+                /*
+                 * CREATE ran with the backend-relative path in path2.
+                 * LOOKUP prefers path2 when it is set, and a mount backend
+                 * does not resolve the VFS absolute path. Refill path2 the
+                 * same way the first LOOKUP did; clearing it made FAT see
+                 * "/disk/..." and return ENOENT, which OPEN mapped to EIO.
+                 */
+                {
+                        const char *port = NULL;
+                        i64 prep;
+
+                        j->path2[0] = '\0';
+                        prep = vfs_namespace_lookup_prepare(j->path,
+                                                            &j->ino,
+                                                            &port,
+                                                            j->path2,
+                                                            sizeof(j->path2));
+                        if (prep < 0) {
+                                vfs_fsm_finish(j, prep);
+                                return;
+                        }
+                        if (prep == 0) {
+                                vfs_inode_fill_path(&j->ino, j->path);
+                                vfs_page_cache_sync_inode(&j->ino);
+                                (void)vfs_fsm_after_inode(j);
+                                return;
+                        }
+                        vfs_fsm_job_set_port(j, port);
+                }
                 if (vfs_fsm_park_or_eio(j,
                                          VFS_BACKEND_OP_LOOKUP,
                                          VFS_STEP_POST_CREATE_LOOKUP)
@@ -542,6 +575,7 @@ void vfs_fsm_resume_path(vfs_fsm_job_t *j,
                         return;
                 }
                 vfs_inode_fill_path(&j->ino, j->path);
+                vfs_page_cache_sync_inode(&j->ino);
                 (void)vfs_fsm_after_inode(j);
                 return;
 
@@ -579,12 +613,20 @@ void vfs_fsm_resume_path(vfs_fsm_job_t *j,
                         return;
                 }
                 j->ino.size = 0;
-                vfs_page_cache_drop(j->ino.path);
+                vfs_page_cache_discard(j->ino.path);
                 ret = vfs_open_install(&j->ino, j->flags);
                 vfs_fsm_finish(j, ret);
                 return;
 
         case VFS_STEP_UNLINK_BE:
+                /*
+                 * Disk unlink does not namespace-commit. Drop dirty cache
+                 * anyway so a later create of the same path cannot write
+                 * the deleted file's pages back.
+                 */
+                if (nested_result >= 0) {
+                        vfs_page_cache_discard(j->path);
+                }
                 vfs_fsm_finish_after_be(j, nested_result, vfs_fsm_commit_unlink);
                 return;
 

@@ -44,6 +44,8 @@
 | `NEWFSTATAT` (14) | **`spu`** | abs path, stat buf, flags |
 | `GETDENTS64` (15) | `ipp` | handle, dirp, count |
 | `GETCWD` (8) | — | **deprecated**（compat 本地） |
+| `UMOUNT` (18) | **`su`** | target, flags；有脏盘页时先写回 |
+| `FSYNC` (24) | **`i`** | handle；脏盘页 WRITE + backend FLUSH |
 
 响应：统一 `KMSG_OP_VFS_RESP` / `"q"`。
 

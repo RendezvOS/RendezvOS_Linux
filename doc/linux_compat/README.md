@@ -34,7 +34,7 @@
 
 | 文档 | 职责 |
 |------|------|
-| [`NEXT_PLAN.md`](NEXT_PLAN.md) | **当前排队**（最短入口；下一刀 M3 其它） |
+| [`NEXT_PLAN.md`](NEXT_PLAN.md) | **当前排队**（最短入口；S1c 已落地，下一刀 M3 其它） |
 | [`PROGRESS.md`](PROGRESS.md) | 阶段总览、缺口索引、工作区盘点 |
 | [`SYSCALLS.md`](SYSCALLS.md) | 分 Phase 的 syscall **目录/路线图**（当前刀看 NEXT_PLAN，不看本文顶栏旧日期） |
 
@@ -72,7 +72,7 @@
 
 ## L — 活跃方案（未完成主线）
 
-| [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md) | I/O 性能主线（S1 批量化 / S2 中断合流 / S3 / S4）：**S2 已过双架构门，S1 已设计未实施，S3 未开始，S4 冻结** |
+| [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md) | I/O 性能主线：**S2 / S2b / S1a / S1b / S3 / S1c ✅**；S4 swap 冻结 |
 
 新开大主线时：新开一篇 L 类方案，并在 `NEXT_PLAN` / `PROGRESS` 挂链；**不要**把已完成方案留在 L。mount M0–M3 已归档 [`archive/MOUNT_PLAN.md`](archive/MOUNT_PLAN.md)。
 

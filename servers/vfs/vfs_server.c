@@ -57,6 +57,9 @@ static void vfs_fsm_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
         if (!km)
                 return;
 
+        if (vfs_fsm_handle_wb_timer(km))
+                return;
+
         if (vfs_fsm_handle_hang_timer(km))
                 return;
 
@@ -99,6 +102,7 @@ static void vfs_data_thread_entry(void)
         vfs_fsm.data_thr = get_cpu_current_thread();
         vfs_server_thread_ptr = vfs_fsm.data_thr;
         vfs_fsm_set_data_thread(vfs_fsm.data_thr);
+        vfs_fsm_wb_timer_start();
 
         pr_info("[VFS] FSM data loop service_id=%u\n", vfs_fsm_service_id);
         ipc_fsm_data_loop(&vfs_fsm, vfs_fsm_dispatch, NULL, vfs_fsm_idle);

@@ -169,6 +169,8 @@ u32 fat32_rofs_bpc(const fat32_rofs_t *fs);
 u32 fat32_rofs_root_clus(const fat32_rofs_t *fs);
 bool fat32_rofs_has_fat_cache(const fat32_rofs_t *fs);
 u64 fat32_rofs_clus_offset(const fat32_rofs_t *fs, u32 clus);
+u32 fat32_rofs_byte_clus(const fat32_rofs_t *fs, u64 off);
+bool fat32_rofs_clus_is_eoc(u32 clus);
 i64 fat32_rofs_fat_next(fat32_rofs_t *fs, u32 clus, u32 *next_out);
 bool fat32_rofs_fat_dirty(const fat32_rofs_t *fs);
 void fat32_rofs_fat_mark_clean(fat32_rofs_t *fs);

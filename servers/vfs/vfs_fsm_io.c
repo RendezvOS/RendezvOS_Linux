@@ -106,6 +106,161 @@ static error_t vfs_fsm_issue_rw_nested(vfs_fsm_job_t *j,
         return vfs_fsm_issue_rw(j, &file->ino, file->offset);
 }
 
+static bool vfs_fsm_write_cacheable(const vfs_open_handle_t *file,
+                                    const vfs_fsm_job_t *j)
+{
+        u64 end;
+
+        if (!file || !j || !vfs_page_cache_disk_inode(&file->ino)) {
+                return false;
+        }
+        end = file->offset + j->count;
+        if (end < file->offset) {
+                return false;
+        }
+        if (file->ino.size > (256u * 1024u) || end > (256u * 1024u)) {
+                return false;
+        }
+        return true;
+}
+
+/*
+ * Disk write-allocate: dirty the page cache and return. A partial page whose
+ * on-disk bytes are not cached nests a page READ first (IO_RMW). The data
+ * thread never waits; writeback is a later FAT WRITE job.
+ */
+static vfs_fsm_disp_t vfs_fsm_write_cached(vfs_fsm_job_t *j,
+                                           vfs_open_handle_t *file,
+                                           linux_proc_resource_t *task)
+{
+        struct allocator *alloc = percpu(kallocator);
+
+        while (j->remaining > 0) {
+                u64 page_off;
+                u64 page_len;
+                u64 wr_end;
+                i64 stored;
+
+                if (j->chunk_len == 0) {
+                        vfs_fsm_finish(j, (i64)j->total);
+                        return VFS_FSM_DONE;
+                }
+
+                page_off = file->offset & ~((u64)PAGE_SIZE - 1u);
+                wr_end = file->offset + j->chunk_len;
+
+                while (page_off < wr_end) {
+                        if (!vfs_page_cache_write_page_ready(&file->ino,
+                                                             page_off,
+                                                             file->offset,
+                                                             j->chunk_len)) {
+                                if (!j->pagebuf) {
+                                        if (!alloc || !alloc->m_alloc) {
+                                                vfs_fsm_finish(
+                                                        j,
+                                                        j->total > 0 ?
+                                                                (i64)j->total :
+                                                                -LINUX_ENOMEM);
+                                                return VFS_FSM_DONE;
+                                        }
+                                        j->pagebuf = (u8 *)alloc->m_alloc(
+                                                alloc, PAGE_SIZE);
+                                        if (!j->pagebuf) {
+                                                vfs_fsm_finish(
+                                                        j,
+                                                        j->total > 0 ?
+                                                                (i64)j->total :
+                                                                -LINUX_ENOMEM);
+                                                return VFS_FSM_DONE;
+                                        }
+                                }
+                                page_len = PAGE_SIZE;
+                                if (page_off < file->ino.size
+                                    && page_len > file->ino.size - page_off) {
+                                        page_len = file->ino.size - page_off;
+                                }
+                                if (page_off >= file->ino.size || page_len == 0) {
+                                        break;
+                                }
+                                j->pg_off = page_off;
+                                j->page_byte = page_len;
+                                {
+                                        error_t e = vfs_fsm_issue_io(
+                                                j,
+                                                &file->ino,
+                                                VFS_BACKEND_OP_READ,
+                                                page_off,
+                                                page_len,
+                                                j->pagebuf,
+                                                VFS_STEP_IO_RMW);
+
+                                        if (e == REND_SUCCESS
+                                            || e == -E_REND_AGAIN) {
+                                                return VFS_FSM_PARKED;
+                                        }
+                                }
+                                vfs_fsm_finish(j,
+                                               j->total > 0 ? (i64)j->total :
+                                                              -LINUX_EIO);
+                                return VFS_FSM_DONE;
+                        }
+                        page_off += PAGE_SIZE;
+                }
+
+                stored = vfs_page_cache_store_dirty(
+                        &file->ino, file->offset, j->chunk, j->chunk_len);
+                if (stored < 0) {
+                        if (j->total > 0) {
+                                vfs_fsm_finish(j, (i64)j->total);
+                                return VFS_FSM_DONE;
+                        }
+                        /* Cache could not take the write: caller writes through.
+                         * The job stays live; do not finish it here. */
+                        return VFS_FSM_FALLBACK;
+                }
+                if ((u64)stored != j->chunk_len) {
+                        vfs_fsm_finish(j,
+                                       j->total + (u64)stored > 0 ?
+                                               (i64)(j->total + (u64)stored) :
+                                               -LINUX_EIO);
+                        return VFS_FSM_DONE;
+                }
+
+                file->offset += j->chunk_len;
+                if (file->offset > file->ino.size) {
+                        file->ino.size = file->offset;
+                }
+                vfs_handle_sync_path(
+                        file->ino.path, file->ino.storage, file->ino.size);
+                j->total += j->chunk_len;
+                j->remaining -= j->chunk_len;
+
+                if (j->remaining == 0) {
+                        vfs_fsm_finish(j, (i64)j->total);
+                        return VFS_FSM_DONE;
+                }
+
+                j->chunk_len = vfs_fsm_rw_chunk_len(j, file);
+                if (j->chunk_len == 0) {
+                        vfs_fsm_finish(j, (i64)j->total);
+                        return VFS_FSM_DONE;
+                }
+                if (linux_mm_load_from_user(task->vs,
+                                            j->user_buf + j->total,
+                                            j->chunk,
+                                            (size_t)j->chunk_len)
+                    != REND_SUCCESS) {
+                        vfs_fsm_finish(j,
+                                       j->total > 0 ? (i64)j->total :
+                                                      -LINUX_EFAULT);
+                        return VFS_FSM_DONE;
+                }
+        }
+
+        vfs_fsm_finish(j, (i64)j->total);
+        return VFS_FSM_DONE;
+}
+
 vfs_fsm_disp_t vfs_fsm_start_rw(vfs_fsm_job_t *j)
 {
         vfs_open_handle_t *file;
@@ -182,6 +337,19 @@ vfs_fsm_disp_t vfs_fsm_start_rw(vfs_fsm_job_t *j)
                     != REND_SUCCESS) {
                         vfs_fsm_finish(j, -LINUX_EFAULT);
                         return VFS_FSM_DONE;
+                }
+                if (vfs_fsm_write_cacheable(file, j)) {
+                        vfs_fsm_disp_t d =
+                                vfs_fsm_write_cached(j, file, task);
+
+                        /*
+                         * DONE means write_cached already replied and freed
+                         * the job. Do not read j after that.
+                         */
+                        if (d != VFS_FSM_FALLBACK) {
+                                return d;
+                        }
+                        /* store failed before any byte: write through */
                 }
         } else {
                 /*
@@ -267,6 +435,31 @@ void vfs_fsm_resume_rw(vfs_fsm_job_t *j, i64 nested_result)
                 return;
         }
 
+        if (j->step == VFS_STEP_IO_RMW) {
+                if ((u64)n < j->page_byte) {
+                        vfs_fsm_finish(j,
+                                       j->total > 0 ? (i64)j->total :
+                                                      -LINUX_EIO);
+                        return;
+                }
+                vfs_page_cache_fill_inode(
+                        &file->ino, j->pg_off, j->pagebuf, (u64)n);
+                {
+                        vfs_fsm_disp_t d =
+                                vfs_fsm_write_cached(j, file, task);
+
+                        if (d != VFS_FSM_FALLBACK) {
+                                return;
+                        }
+                }
+                e = vfs_fsm_issue_rw_nested(j, file);
+                if (e == REND_SUCCESS || e == -E_REND_AGAIN) {
+                        return;
+                }
+                vfs_fsm_finish(j, j->total > 0 ? (i64)j->total : -LINUX_EIO);
+                return;
+        }
+
         if (j->kind == VFS_KIND_READ) {
                 /*
                  * S2: the request was page-snapped (extended to page end)
@@ -285,8 +478,13 @@ void vfs_fsm_resume_rw(vfs_fsm_job_t *j, i64 nested_result)
                 }
                 advance = 0;
         } else if (j->kind == VFS_KIND_WRITE) {
-                /* Disk-backed files may have been cached on exec/read. */
-                vfs_page_cache_drop(file->ino.path);
+                /* Write-through fallback: cached bytes are now stale. */
+                vfs_page_cache_discard(file->ino.path);
+                if (file->offset + advance > file->ino.size) {
+                        file->ino.size = file->offset + advance;
+                }
+                vfs_handle_sync_path(
+                        file->ino.path, file->ino.storage, file->ino.size);
         }
 
         file->offset += advance;
@@ -646,6 +844,55 @@ void vfs_fsm_on_client_msg(const kmsg_t *km)
                 return;
         }
 
+        if (opcode == KMSG_OP_VFS_FSYNC) {
+                decode_err = ipc_serial_decode(km->payload,
+                                               km->hdr.payload_len,
+                                               VFS_KMSG_FMT_FSYNC "t",
+                                               &param1,
+                                               &rp);
+                if (decode_err != REND_SUCCESS
+                    || !vfs_fsm_pid_from_reply(hint, rp, &pid)) {
+                        vfs_fsm_reply_oneshot(rp ? rp : hint, -LINUX_EINVAL);
+                        return;
+                }
+                j = vfs_fsm_job_begin(rp, hint, pid);
+                if (!j) {
+                        vfs_fsm_reply_oneshot(rp ? rp : hint, -LINUX_ENOMEM);
+                        return;
+                }
+                j->kind = VFS_KIND_FSYNC;
+                j->handle = (u32)param1;
+                (void)vfs_fsm_start_fsync(j);
+                return;
+        }
+
+        if (opcode == KMSG_OP_VFS_UMOUNT) {
+                char *target = NULL;
+
+                decode_err = ipc_serial_decode(km->payload,
+                                               km->hdr.payload_len,
+                                               VFS_KMSG_FMT_UMOUNT "t",
+                                               &target,
+                                               &param1,
+                                               &rp);
+                if (decode_err != REND_SUCCESS || !target
+                    || !vfs_fsm_pid_from_reply(hint, rp, &pid)) {
+                        vfs_fsm_reply_oneshot(rp ? rp : hint, -LINUX_EINVAL);
+                        return;
+                }
+                j = vfs_fsm_job_begin(rp, hint, pid);
+                if (!j) {
+                        vfs_fsm_reply_oneshot(rp ? rp : hint, -LINUX_ENOMEM);
+                        return;
+                }
+                j->kind = VFS_KIND_UMOUNT;
+                strncpy(j->path, target, sizeof(j->path) - 1);
+                j->path[sizeof(j->path) - 1] = '\0';
+                j->umount_flags = param1;
+                (void)vfs_fsm_start_umount(j);
+                return;
+        }
+
         if (opcode == KMSG_OP_VFS_READ || opcode == KMSG_OP_VFS_WRITE) {
                 decode_err = ipc_serial_decode(km->payload,
                                                km->hdr.payload_len,
@@ -711,14 +958,6 @@ void vfs_fsm_on_client_msg(const kmsg_t *km)
                                                        &param3,
                                                        &rp);
                         break;
-                case KMSG_OP_VFS_UMOUNT:
-                        decode_err = ipc_serial_decode(km->payload,
-                                                       km->hdr.payload_len,
-                                                       VFS_KMSG_FMT_UMOUNT "t",
-                                                       &str,
-                                                       &param1,
-                                                       &rp);
-                        break;
                 case KMSG_OP_VFS_BACKEND_REGISTER: {
                         Thread_Base *data_thr = NULL;
                         u32 caps32 = 0;
@@ -782,9 +1021,6 @@ void vfs_fsm_on_client_msg(const kmsg_t *km)
                 case KMSG_OP_VFS_LSEEK:
                         result = vfs_lseek_handle(
                                 (u32)param1, (i64)param2, (i32)param3);
-                        break;
-                case KMSG_OP_VFS_UMOUNT:
-                        result = vfs_mount_unregister(str, param1);
                         break;
                 default:
                         result = -LINUX_ENOSYS;

@@ -1,3 +1,13 @@
+# Core initcall 与 x86_64 参数传递旧笔记（归档）
+
+> 从仓库根目录 `memory/core_initcall_mechanism.md` 迁入（2026-12-22）。  
+> **不要当现状读。**
+>
+> - initcall 真源：[`core/docs/v0.1/full/01-启动与初始化/01-01-模块初始化与内核入口.md`](../../../core/docs/v0.1/full/01-启动与初始化/01-01-模块初始化与内核入口.md)
+> - 兼容层 BSP / per-CPU 挂钩：[`include/linux_compat/initcall.h`](../../../include/linux_compat/initcall.h)
+> - 下文 x86_64 `run_thread` 片段是旧现场。当前 `core/arch/x86_64/task/arch_run_thread.S` 已从高位参数往低位装，最后才覆盖 `%rdi`。
+> - 「符号存在但运行时为 NULL」一节是未核实猜测，不是结论。
+
 ---
 name: core_initcall_mechanism
 description: RendezvOS core/ initcall机制和x86_64参数传递bug
@@ -69,4 +79,3 @@ call *%rax
 1. 链接顺序问题
 2. 符号可见性问题
 3. 编译单元之间的符号解析错误
-

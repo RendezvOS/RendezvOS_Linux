@@ -49,6 +49,7 @@
 #define KMSG_OP_VFS_BACKEND_REGISTER (KMSG_OP_VFS_FIRST + 21u)
 #define KMSG_OP_VFS_READLINKAT       (KMSG_OP_VFS_FIRST + 22u)
 #define KMSG_OP_VFS_FACCESSAT        (KMSG_OP_VFS_FIRST + 23u)
+#define KMSG_OP_VFS_FSYNC            (KMSG_OP_VFS_FIRST + 24u)
 
 /* Response: single i64 (Linux errno or non-negative syscall result). */
 #define KMSG_OP_VFS_RESP  0u
@@ -80,5 +81,6 @@
 #define VFS_KMSG_FMT_BACKEND_REGISTER "ssuup"
 #define VFS_KMSG_FMT_READLINKAT       "spu"
 #define VFS_KMSG_FMT_FACCESSAT        "suu"
+#define VFS_KMSG_FMT_FSYNC            "i"
 
 #endif /* _LINUX_COMPAT_FS_VFS_PROTOCOL_H_ */

@@ -14,13 +14,13 @@
 |------|------|
 | **控制线程** | 具名 listen `blk_vdN_listen`（一块盘一个实例）：BIND 交出该盘 blk data 线程；UT 消息仍转发 data inbox |
 | **数据线程** | 无 port；`ipc_fsm_data_loop` 只 drain inbox；空则 `schedule` |
-| **ISR** | ack + `ipc_fsm_post_to_data(BLK_MSG_IRQ_DONE)`（system proxy） |
+| **ISR** | core notify：ack 设备；未 bind 只 ack。gate 空闲且本线未入 pending 链则向 data inbox 投 `BLK_MSG_IRQ_DONE`（`"q"`，system proxy），否则挂上本 CPU pending 链，最外层 leave 再发 |
 
 Caller（FAT nest / 同步 kern 路径）身份与回复约定：过渡期仍支持 TLV `'t'`（具名 reply port 或 `@n` cookie）；FSM 续跑字段见 §4。
 
 ---
 
-## 2. 状态（每 job；设备上至多一个 in-flight DMA）
+## 2. 状态（每 job；设备上至多 `BLK_DEPTH_K=8` 笔 in-flight DMA）
 
 | 状态 | 含义 |
 |------|------|
@@ -31,7 +31,7 @@ Caller（FAT nest / 同步 kern 路径）身份与回复约定：过渡期仍支
 
 `DEFINE_INIT` 为每块在场 virtio 起对应实例。该盘 FAT 尚未完成 boot 直读时，`vfs_fat32_boot_io_done_dev(N)` 为假，本盘 data **不得**占 virtio。假盘（无 virtio）：只起 `vd0`；`READ`/`WRITE` 在 `BLK_ST_RW_PROG` 内同步拷贝后直接 `REPLY`，不进 `WAIT_IRQ`。
 
-**排队**：`WAIT_IRQ` / `RW_PROG` 期间若又 dequeue 到 `READ`/`WRITE`，链入 `pending` 队列；回到 `IDLE` 再取。
+**排队**：活跃槽满（`n_active == 8`）时新 `READ`/`WRITE` 链入 `pending`；有空槽即取。对齐且剩余 ≥512 B 的段一次提交最多 8 扇区，DMA 目标是 caller 的内核缓冲；首尾残段与 RMW 仍走该槽 512 B bounce、`nsectors=1`。收割循环以 `virtio_blk_used_pending_dev`（`used->idx != last_used_idx`）判空，不以 `get_buf()==NULL` 判空。S1c：数据线程在 drain 前 `avail->flags |= NO_INTERRUPT`，drain 后清位并复查 `used->idx`；ISR 不写该 flag。idle 收割走同一条路径，等待期间不得把 `NO_INTERRUPT` 留着。每条 dispatch 出口都 `pump`：先填空槽，再在 `WAIT_IRQ` 已发布后 kick。
 
 ---
 
@@ -88,7 +88,7 @@ Caller（FAT nest / 同步 kern 路径）身份与回复约定：过渡期仍支
 杂项：
 
 - `IRQ_DONE` 且状态不是 `WAIT_IRQ`：丢弃/计数（假中断），保持当前态。
-- **ISR 门控**：`blk_irq_notify` 仅在 `WAIT_IRQ` 且尚无 in-flight `IRQ_DONE` 时 `post`（合并）；非 `WAIT_IRQ` 的完成靠 data `idle` 里 `try_harvest`。避免 IDLE 下 virtio 杂散中断狂刷 inbox。  
+- **IRQ 合并**：IRQ reentry gate 忙时同一条线只保留一个 pending；data 处理 `IRQ_DONE` 时若不是 `WAIT_IRQ` 则丢弃。非等待期的完成仍靠 `idle` 里 `try_harvest`。
 - `FLUSH`：立即回复 0（直至有真实 cache）。  
 - `LOOKUP` 等非块 opcode：回复 `-ENOSYS`（与现 leaf 一致）。
 
@@ -100,8 +100,8 @@ Caller（FAT nest / 同步 kern 路径）身份与回复约定：过渡期仍支
 
 - caller 回复身份（reply port 名或 nest cookie + peer）  
 - `offset / len / buf / is_write / done`  
-- 当前 sector  bounce、`vq` cookie  
-- `state`
+- 当前 sector、本槽 bounce、`vq` cookie、per-job hang handle  
+- `waiting_irq`
 
 向下（对 virtio）无「callee Server」；等待对象是 **IRQ 消息**。对上续跑字段由 caller（FAT）自行编码；blk 回复时原样走 nest/reply 通道。
 
@@ -110,8 +110,11 @@ Caller（FAT nest / 同步 kern 路径）身份与回复约定：过渡期仍支
 ## 6. 实现检查单
 
 - [x] 控制 + 数据拆分；listen 不进数据线程阻塞路径  
-- [x] ISR 只 ack + post `BLK_MSG_IRQ_DONE`  
+- [x] ISR 只 ack + 经 core notify 投 `BLK_MSG_IRQ_DONE`
 - [x] 无 `virtio_vq_wait_buf` 阻塞/无界 spin 挂在数据线程业务路径  
 - [x] pending 队列在回到 IDLE 时排空  
 - [x] 迁入后删除旧「handler 内 wait_buf 整段 xfer」路径  
 - [x] 空 inbox 时 idle 钩子可 `try_complete`（防丢中断）  
+- [x] 深度 K=8；drain 不把 bogus used id 当成环空  
+- [x] 对齐多扇区直达 DMA；残段 bounce  
+- [x] S1c 动态 `NO_INTERRUPT`：数据线程独占写 `avail->flags`；mask → drain → unmask → 复查  

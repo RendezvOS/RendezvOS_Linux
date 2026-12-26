@@ -10,6 +10,7 @@
 #include "vfs_handle.h"
 #include <linux_compat/fs/vfs_path.h>
 #include "vfs_namespace.h"
+#include "vfs_page_cache.h"
 #include "vfs_rpc.h"
 
 #include <common/string.h>
@@ -173,5 +174,6 @@ i64 vfs_fstat_handle(pid_t pid, u32 handle, u64 user_statbuf)
                 return -LINUX_EBADF;
         }
 
+        vfs_page_cache_sync_inode(&file->ino);
         return vfs_store_inode_stat(task, user_statbuf, &file->ino);
 }

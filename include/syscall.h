@@ -52,6 +52,7 @@ i64 sys_dup3(i32 oldfd, i32 newfd, i32 flags);
 i64 sys_fcntl(i32 fd, i32 cmd, u64 arg);
 i64 sys_openat(i32 dirfd, u64 user_pathname, i32 flags, u64 mode);
 i64 sys_close(i32 fd);
+i64 sys_fsync(i32 fd);
 i64 sys_read(i32 fd, u64 user_buf, u64 count);
 i64 sys_write(i32 fd, u64 user_buf, u64 count);
 i64 sys_ioctl(i32 fd, u32 request, u64 user_arg);

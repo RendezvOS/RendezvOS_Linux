@@ -14,6 +14,7 @@
 #include <linux_compat/ipc/fsm_trace.h>
 #include <linux_compat/ipc/rpc.h>
 #include <linux_compat/virtio/virtio_blk.h>
+#include <linux_compat/virtio/virtio_mb.h>
 #include <modules/log/log.h>
 #include <rendezvos/error.h>
 #include <rendezvos/ipc/ipc_serial.h>
@@ -34,6 +35,11 @@
 extern struct Port_Table *global_port_table;
 
 #define VFS_BLKDEV_PSEUDO_SIZE (64u * 1024u)
+#define BLK_MAX_SECTORS        8u
+#define BLK_DEPTH_K            VIRTIO_BLK_DEPTH_MAX
+#define BLK_DRAIN_BUDGET       BLK_DEPTH_K
+/* Bound mask/drain/unmask/recheck rounds; leftover used is idle's job. */
+#define BLK_NAPI_ROUNDS        (BLK_DEPTH_K + 1u)
 
 typedef struct blk_job {
         struct blk_job *next;
@@ -47,7 +53,10 @@ typedef struct blk_job {
         u64 in_sec;
         u64 chunk;
         bool rmw_after_read;
+        bool waiting_irq;
         void *vq_cookie;
+        u8 *bounce;
+        fsm_hang_timeout_t hang;
 } blk_job_t;
 
 typedef struct blk_inst {
@@ -62,15 +71,18 @@ typedef struct blk_inst {
         volatile bool serving_flag;
         ipc_fsm_server_t fsm;
         volatile blk_fsm_state_t st;
-        blk_job_t *active;
+        blk_job_t *slots[BLK_DEPTH_K];
+        unsigned n_active;
+        volatile unsigned n_waiting;
+        unsigned peak_inflight;
         blk_job_t *pending_head;
         blk_job_t *pending_tail;
-        u8 *bounce;
+        u8 *bounce_pool[BLK_DEPTH_K];
+        bool need_kick;
         unsigned wait_irq_idle;
         volatile u64 irq_posted;
         /* Telemetry: ISR-context increments — must be atomic. */
         atomic64_t irq_dropped;
-        fsm_hang_timeout_t hang;
 } blk_inst_t;
 
 static blk_inst_t g_blk[VFS_DISK_MAX];
@@ -89,13 +101,71 @@ bool vfs_blkdev_serving(void)
         return vfs_blkdev_serving_dev(0);
 }
 
-static void blk_arm_wait_irq_hang(blk_inst_t *b)
+static void blk_arm_wait_irq_hang(blk_inst_t *b, blk_job_t *j)
 {
         Thread_Base *data = b->fsm.data_thr;
 
+        if (!j)
+                return;
         if (!data)
                 data = get_cpu_current_thread();
-        (void)fsm_hang_timeout_arm(&b->hang, data, "blk WAIT_IRQ", 0);
+        (void)fsm_hang_timeout_arm(&j->hang, data, "blk WAIT_IRQ", 0);
+}
+
+static void blk_refresh_st(blk_inst_t *b)
+{
+        if (!b)
+                return;
+        if (b->n_active == 0)
+                b->st = BLK_ST_IDLE;
+        else if (b->n_waiting)
+                b->st = BLK_ST_RW_WAIT_IRQ;
+        else
+                b->st = BLK_ST_RW_PROG;
+}
+
+static int blk_slot_of(blk_inst_t *b, blk_job_t *j)
+{
+        unsigned i;
+
+        if (!b || !j)
+                return -1;
+        for (i = 0; i < BLK_DEPTH_K; i++) {
+                if (b->slots[i] == j)
+                        return (int)i;
+        }
+        return -1;
+}
+
+static blk_job_t *blk_job_by_cookie(blk_inst_t *b, void *cookie)
+{
+        unsigned i;
+
+        if (!b || !cookie)
+                return NULL;
+        for (i = 0; i < BLK_DEPTH_K; i++) {
+                if (b->slots[i] && b->slots[i]->vq_cookie == cookie)
+                        return b->slots[i];
+        }
+        return NULL;
+}
+
+static bool blk_ensure_bounce_pool(blk_inst_t *b)
+{
+        struct allocator *alloc = percpu(kallocator);
+        unsigned i;
+
+        if (!alloc || !alloc->m_alloc)
+                return false;
+        for (i = 0; i < BLK_DEPTH_K; i++) {
+                if (b->bounce_pool[i])
+                        continue;
+                b->bounce_pool[i] =
+                        alloc->m_alloc(alloc, VIRTIO_BLK_SECTOR_SIZE);
+                if (!b->bounce_pool[i])
+                        return false;
+        }
+        return true;
 }
 
 static error_t vfs_blkdev_ensure_slice(blk_inst_t *b)
@@ -153,7 +223,10 @@ static void blk_job_free(blk_job_t *j)
 {
         struct allocator *alloc = percpu(kallocator);
 
-        if (!j || !alloc || !alloc->m_free)
+        if (!j)
+                return;
+        fsm_hang_timeout_cancel(&j->hang);
+        if (!alloc || !alloc->m_free)
                 return;
         alloc->m_free(alloc, j);
 }
@@ -240,25 +313,55 @@ static u64 blk_virtio_size(blk_inst_t *b)
         return virtio_blk_capacity_sectors_dev(b->idx) * VIRTIO_BLK_SECTOR_SIZE;
 }
 
-static void blk_finish_job(blk_inst_t *b, i64 result)
+static void blk_finish_job(blk_inst_t *b, blk_job_t *j, i64 result)
 {
-        blk_job_t *j = b->active;
+        int slot;
 
-        fsm_hang_timeout_cancel(&b->hang);
-        b->active = NULL;
-        b->st = BLK_ST_IDLE;
-        if (j) {
-                fsm_tr("blk finish res=%lld\n", (long long)result);
-                blk_reply_caller(b, j->reply, result);
-                blk_job_free(j);
+        if (!j)
+                return;
+        fsm_hang_timeout_cancel(&j->hang);
+        if (j->waiting_irq && b->n_waiting)
+                b->n_waiting--;
+        j->waiting_irq = false;
+        slot = blk_slot_of(b, j);
+        if (slot >= 0) {
+                b->slots[slot] = NULL;
+                if (b->n_active)
+                        b->n_active--;
         }
+        blk_refresh_st(b);
+        fsm_tr("blk finish res=%lld\n", (long long)result);
+        blk_reply_caller(b, j->reply, result);
+        blk_job_free(j);
 }
 
-static bool blk_submit_segment(blk_inst_t *b);
-
-static bool blk_advance_after_dma(blk_inst_t *b)
+static bool blk_direct_dma(const blk_job_t *j)
 {
-        blk_job_t *j = b->active;
+        return j && j->in_sec == 0 && j->chunk >= VIRTIO_BLK_SECTOR_SIZE
+               && (j->chunk % VIRTIO_BLK_SECTOR_SIZE) == 0;
+}
+
+static void blk_publish_wait(blk_inst_t *b, blk_job_t *j)
+{
+        if (!j->waiting_irq) {
+                j->waiting_irq = true;
+                b->n_waiting++;
+                /* ISR on another CPU gates IRQ_DONE on n_waiting. */
+                virtio_wmb();
+                if (b->n_waiting > b->peak_inflight)
+                        b->peak_inflight = b->n_waiting;
+        }
+        b->wait_irq_idle = 0;
+        blk_arm_wait_irq_hang(b, j);
+        b->need_kick = true;
+        blk_refresh_st(b);
+}
+
+static bool blk_submit_job(blk_inst_t *b, blk_job_t *j);
+static void blk_pump(blk_inst_t *b);
+
+static bool blk_advance_after_dma(blk_inst_t *b, blk_job_t *j)
+{
         error_t err;
 
         if (!j)
@@ -266,86 +369,149 @@ static bool blk_advance_after_dma(blk_inst_t *b)
 
         err = virtio_blk_finish(j->vq_cookie);
         j->vq_cookie = NULL;
+        if (j->waiting_irq && b->n_waiting)
+                b->n_waiting--;
+        j->waiting_irq = false;
+        fsm_hang_timeout_cancel(&j->hang);
         if (err != REND_SUCCESS) {
-                blk_finish_job(b, -LINUX_EIO);
+                blk_finish_job(b, j, -LINUX_EIO);
                 return true;
         }
 
         if (j->rmw_after_read) {
-                memcpy(b->bounce + j->in_sec,
+                memcpy(j->bounce + j->in_sec,
                        (const u8 *)j->buf + j->done,
                        (size_t)j->chunk);
                 j->rmw_after_read = false;
                 err = virtio_blk_submit_dev(b->idx,
                                             VIRTIO_BLK_T_OUT,
                                             j->sector,
-                                            b->bounce,
+                                            j->bounce,
                                             1,
                                             &j->vq_cookie);
                 if (err != REND_SUCCESS) {
-                        blk_finish_job(b, -LINUX_EIO);
+                        blk_finish_job(b, j, -LINUX_EIO);
                         return true;
                 }
-                /* Publish WAIT_IRQ before kicking (see blk_submit_segment). */
-                b->st = BLK_ST_RW_WAIT_IRQ;
-                b->wait_irq_idle = 0;
-                blk_arm_wait_irq_hang(b);
-                virtio_blk_kick_dev(b->idx);
+                /* Publish WAIT_IRQ before the caller kicks. */
+                blk_publish_wait(b, j);
                 return true;
         }
 
-        if (!j->is_write
-            && (j->in_sec != 0 || j->chunk != VIRTIO_BLK_SECTOR_SIZE)) {
+        if (!j->is_write && !blk_direct_dma(j)) {
                 memcpy((u8 *)j->buf + j->done,
-                       b->bounce + j->in_sec,
+                       j->bounce + j->in_sec,
                        (size_t)j->chunk);
         }
 
         j->done += j->chunk;
-        b->st = BLK_ST_RW_PROG;
-        return blk_submit_segment(b);
+        blk_refresh_st(b);
+        return blk_submit_job(b, j);
 }
 
+/*
+ * Drain by used-ring occupancy, not get_buf()!=NULL. A bogus used id
+ * returns NULL after skipping one slot; treating that as empty would
+ * drop the remaining completions and wedge the chain.
+ */
+static bool blk_drain_used(blk_inst_t *b)
+{
+        unsigned budget = BLK_DRAIN_BUDGET;
+        bool progressed = false;
+
+        while (budget && virtio_blk_used_pending_dev(b->idx)) {
+                void *cookie = NULL;
+                u32 len = 0;
+                error_t err;
+                blk_job_t *j;
+
+                budget--;
+                err = virtio_blk_try_complete_dev(b->idx, &cookie, &len);
+                (void)len;
+                if (err == -E_REND_AGAIN)
+                        continue;
+                if (err != REND_SUCCESS) {
+                        pr_error("[VFS/blkdev] harvest failed\n");
+                        continue;
+                }
+                j = blk_job_by_cookie(b, cookie);
+                if (!j) {
+                        pr_error("[VFS/blkdev] unexpected vq cookie\n");
+                        (void)virtio_blk_finish(cookie);
+                        continue;
+                }
+                b->wait_irq_idle = 0;
+                fsm_tr("blk harvest ok sec=%llu done=%llu/%llu\n",
+                       (unsigned long long)j->sector,
+                       (unsigned long long)j->done,
+                       (unsigned long long)j->len);
+                (void)blk_advance_after_dma(b, j);
+                progressed = true;
+        }
+        blk_refresh_st(b);
+        return progressed;
+}
+
+/*
+ * NAPI analogue on the data thread, not in the ISR.
+ *
+ * virtio's event source is the used ring; the IRQ is only a wake hint.
+ * "Turn the source off" here means avail->flags |= NO_INTERRUPT, written
+ * only by this thread. core irq_disable is a controller-line switch bound
+ * to the CPU that requested the IRQ, and this data thread may run elsewhere.
+ *
+ * Sequence: mask → drain → unmask → recheck used->idx. Recheck is the
+ * lost-event guard: a completion between the last drain observation and
+ * the flag clear may not raise another interrupt.
+ *
+ * Idle harvest uses the same path. Leaving NO_INTERRUPT set across a wait
+ * would wedge WAIT_IRQ, so every exit that saw a mask reopens interrupts.
+ */
 static bool blk_try_harvest(blk_inst_t *b)
 {
-        blk_job_t *j = b->active;
-        void *cookie = NULL;
-        u32 len = 0;
-        error_t err;
+        unsigned round;
+        bool progressed = false;
 
-        if (b->st != BLK_ST_RW_WAIT_IRQ || !j)
+        if (!b || !b->use_virtio)
                 return false;
 
-        err = virtio_blk_try_complete_dev(b->idx, &cookie, &len);
-        (void)len;
-        if (err == -E_REND_AGAIN)
+        if (b->n_waiting == 0) {
+                if (virtio_blk_interrupts_suppressed_dev(b->idx))
+                        virtio_blk_set_interrupt_suppress_dev(b->idx, false);
                 return false;
-        if (err != REND_SUCCESS) {
-                blk_finish_job(b, -LINUX_EIO);
-                return true;
         }
-        if (j->vq_cookie && cookie != j->vq_cookie) {
-                pr_error("[VFS/blkdev] unexpected vq cookie\n");
-                (void)virtio_blk_finish(cookie);
-                blk_finish_job(b, -LINUX_EIO);
-                return true;
+
+        /*
+         * Idle polls this constantly. If the ring is empty, do not churn
+         * avail->flags; just make sure a leftover mask cannot hide the
+         * next completion.
+         */
+        if (!virtio_blk_used_pending_dev(b->idx)) {
+                if (virtio_blk_interrupts_suppressed_dev(b->idx))
+                        virtio_blk_set_interrupt_suppress_dev(b->idx, false);
+                return false;
         }
-        j->vq_cookie = cookie;
-        b->wait_irq_idle = 0;
-        fsm_hang_timeout_cancel(&b->hang);
-        fsm_tr("blk harvest ok sec=%llu done=%llu/%llu\n",
-               (unsigned long long)j->sector,
-               (unsigned long long)j->done,
-               (unsigned long long)j->len);
-        return blk_advance_after_dma(b);
+
+        for (round = 0; round < BLK_NAPI_ROUNDS; round++) {
+                virtio_blk_set_interrupt_suppress_dev(b->idx, true);
+                progressed |= blk_drain_used(b);
+                virtio_blk_set_interrupt_suppress_dev(b->idx, false);
+                if (b->n_waiting == 0)
+                        break;
+                if (!virtio_blk_used_pending_dev(b->idx))
+                        break;
+        }
+        if (virtio_blk_interrupts_suppressed_dev(b->idx))
+                virtio_blk_set_interrupt_suppress_dev(b->idx, false);
+        return progressed;
 }
 
-static bool blk_submit_segment(blk_inst_t *b)
+static bool blk_submit_job(blk_inst_t *b, blk_job_t *j)
 {
-        blk_job_t *j = b->active;
         u64 size;
         error_t err;
         u32 type;
+        u32 nsectors;
         void *dma_buf;
 
         if (!j)
@@ -353,108 +519,132 @@ static bool blk_submit_segment(blk_inst_t *b)
 
         size = blk_virtio_size(b);
         if (j->offset >= size) {
-                blk_finish_job(b, 0);
+                blk_finish_job(b, j, 0);
                 return true;
         }
         if (j->len > size - j->offset)
                 j->len = size - j->offset;
 
         if (j->done >= j->len) {
-                b->st = BLK_ST_REPLY;
-                blk_finish_job(b, (i64)j->done);
+                blk_finish_job(b, j, (i64)j->done);
                 return true;
         }
 
         {
                 u64 off = j->offset + j->done;
+                u64 remain = j->len - j->done;
 
                 j->sector = off / VIRTIO_BLK_SECTOR_SIZE;
                 j->in_sec = off % VIRTIO_BLK_SECTOR_SIZE;
-                j->chunk = VIRTIO_BLK_SECTOR_SIZE - j->in_sec;
-                if (j->chunk > j->len - j->done)
-                        j->chunk = j->len - j->done;
+                if (j->in_sec == 0 && remain >= VIRTIO_BLK_SECTOR_SIZE) {
+                        nsectors = (u32)(remain / VIRTIO_BLK_SECTOR_SIZE);
+                        if (nsectors > BLK_MAX_SECTORS)
+                                nsectors = BLK_MAX_SECTORS;
+                        j->chunk = (u64)nsectors * VIRTIO_BLK_SECTOR_SIZE;
+                } else {
+                        j->chunk = VIRTIO_BLK_SECTOR_SIZE - j->in_sec;
+                        if (j->chunk > remain)
+                                j->chunk = remain;
+                        nsectors = 1;
+                }
         }
 
         j->rmw_after_read = false;
 
-        if (j->in_sec == 0 && j->chunk == VIRTIO_BLK_SECTOR_SIZE) {
+        /*
+         * DMA targets are kernel-resident VAs from the caller server
+         * (never user pointers). Multi-sector spans must also be
+         * physically contiguous: kmalloc >2048 is page-backed.
+         */
+        if (blk_direct_dma(j)) {
                 type = j->is_write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
                 dma_buf = (u8 *)j->buf + j->done;
         } else if (j->is_write) {
                 type = VIRTIO_BLK_T_IN;
-                dma_buf = b->bounce;
+                dma_buf = j->bounce;
                 j->rmw_after_read = true;
+                nsectors = 1;
         } else {
                 type = VIRTIO_BLK_T_IN;
-                dma_buf = b->bounce;
+                dma_buf = j->bounce;
+                nsectors = 1;
         }
 
         err = virtio_blk_submit_dev(
-                b->idx, type, j->sector, dma_buf, 1, &j->vq_cookie);
+                b->idx, type, j->sector, dma_buf, nsectors, &j->vq_cookie);
         if (err != REND_SUCCESS) {
                 fsm_tr("blk submit fail err=%d sec=%llu\n",
                        (int)err,
                        (unsigned long long)j->sector);
-                blk_finish_job(b, -LINUX_EIO);
+                blk_finish_job(b, j, -LINUX_EIO);
                 return true;
         }
-        b->st = BLK_ST_RW_WAIT_IRQ;
-        b->wait_irq_idle = 0;
-        blk_arm_wait_irq_hang(b);
-        /*
-         * Kick last: submit only queued the request. If we kicked before
-         * st==WAIT_IRQ was published, the completion IRQ (ISR gates on
-         * st==BLK_ST_WAIT_IRQ) would fire too early and be dropped, and
-         * IRQ mode would silently degrade to idle-poll forever.
-         */
-        virtio_blk_kick_dev(b->idx);
-        fsm_tr("blk WAIT_IRQ sec=%llu done=%llu/%llu wr=%d\n",
+        blk_publish_wait(b, j);
+        fsm_tr("blk WAIT_IRQ sec=%llu nsec=%u done=%llu/%llu wr=%d\n",
                (unsigned long long)j->sector,
+               nsectors,
                (unsigned long long)j->done,
                (unsigned long long)j->len,
                j->is_write ? 1 : 0);
         return true;
 }
 
+static bool blk_attach_slot(blk_inst_t *b, blk_job_t *j)
+{
+        unsigned i;
+
+        for (i = 0; i < BLK_DEPTH_K; i++) {
+                if (b->slots[i])
+                        continue;
+                if (!blk_ensure_bounce_pool(b))
+                        return false;
+                b->slots[i] = j;
+                j->bounce = b->bounce_pool[i];
+                b->n_active++;
+                blk_refresh_st(b);
+                return true;
+        }
+        return false;
+}
+
 static void blk_start_job(blk_inst_t *b, blk_job_t *j)
 {
-        b->active = j;
-        b->st = BLK_ST_RW_PROG;
-
         if (!b->use_virtio) {
                 i64 r = blk_pseudo_rw(b, j);
 
-                blk_finish_job(b, r);
+                blk_reply_caller(b, j->reply, r);
+                blk_job_free(j);
                 return;
         }
 
-        if (!b->bounce) {
-                struct allocator *alloc = percpu(kallocator);
-
-                if (!alloc || !alloc->m_alloc) {
-                        blk_finish_job(b, -LINUX_ENOMEM);
-                        return;
-                }
-                b->bounce = alloc->m_alloc(alloc, VIRTIO_BLK_SECTOR_SIZE);
-                if (!b->bounce) {
-                        blk_finish_job(b, -LINUX_ENOMEM);
-                        return;
-                }
+        if (!blk_attach_slot(b, j)) {
+                blk_reply_caller(b, j->reply, -LINUX_ENOMEM);
+                blk_job_free(j);
+                return;
         }
-
-        (void)blk_submit_segment(b);
+        (void)blk_submit_job(b, j);
 }
 
-static void blk_kick_pending(blk_inst_t *b)
+static void blk_pump(blk_inst_t *b)
 {
         blk_job_t *j;
 
-        while (b->st == BLK_ST_IDLE) {
+        while (b->n_active < BLK_DEPTH_K) {
                 j = blk_pending_pop(b);
                 if (!j)
-                        return;
+                        break;
                 blk_start_job(b, j);
         }
+        /*
+         * Kick last: submit only queued the request. If we kicked before
+         * WAIT_IRQ was published, the completion IRQ would fire too early
+         * and be dropped.
+         */
+        if (b->need_kick) {
+                b->need_kick = false;
+                virtio_blk_kick_dev(b->idx);
+        }
+        blk_refresh_st(b);
 }
 
 static blk_job_t *blk_job_from_rw(const kmsg_t *km, bool is_write,
@@ -513,25 +703,30 @@ static void blk_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
                 return;
 
         if (fsm_hang_timeout_is_timer_opcode(km->hdr.opcode)) {
-                (void)fsm_hang_timeout_handle_kmsg(&b->hang, km);
-                return;
+                unsigned i;
+
+                for (i = 0; i < BLK_DEPTH_K; i++) {
+                        if (b->slots[i]
+                            && fsm_hang_timeout_handle_kmsg(&b->slots[i]->hang,
+                                                            km))
+                                break;
+                }
+                goto kick;
         }
 
-        if (b->st == BLK_ST_RW_WAIT_IRQ)
+        if (b->n_waiting)
                 (void)blk_try_harvest(b);
 
         switch (km->hdr.opcode) {
         case BLK_MSG_IRQ_DONE:
                 atomic64_store(&b->irq_posted, 0);
-                if (b->st != BLK_ST_RW_WAIT_IRQ) {
-                        return;
-                }
+                if (b->n_waiting == 0 && b->st != BLK_ST_RW_WAIT_IRQ)
+                        break;
                 fsm_tr("blk IRQ_DONE st=%d drop=%u\n",
                        (int)b->st,
                        (unsigned)b->irq_dropped.counter);
                 (void)blk_try_harvest(b);
-                blk_kick_pending(b);
-                return;
+                break;
 
         case BLK_MSG_READ:
         case BLK_MSG_WRITE:
@@ -544,31 +739,30 @@ static void blk_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
                                         km->payload, km->hdr.payload_len);
                         if (trp && trp[0])
                                 blk_reply_caller(b, trp, -LINUX_EINVAL);
-                        return;
+                        break;
                 }
-                if (b->st != BLK_ST_IDLE) {
+                if (b->n_active >= BLK_DEPTH_K) {
                         fsm_tr("blk pending opc=%u st=%d\n",
                                km->hdr.opcode,
                                (int)b->st);
                         blk_pending_push(b, j);
-                        return;
+                        break;
                 }
                 fsm_tr("blk start opc=%u off=%llu len=%llu\n",
                        km->hdr.opcode,
                        (unsigned long long)j->offset,
                        (unsigned long long)j->len);
                 blk_start_job(b, j);
-                blk_kick_pending(b);
-                return;
+                break;
 
         case BLK_MSG_FLUSH:
                 err = ipc_serial_decode(
                         km->payload, km->hdr.payload_len, "pt", &ino, &rp);
                 (void)ino;
                 if (err != REND_SUCCESS || !rp)
-                        return;
+                        break;
                 blk_reply_caller(b, rp, 0);
-                return;
+                break;
 
         case BLK_MSG_LOOKUP:
         case BLK_MSG_TRUNC:
@@ -578,9 +772,18 @@ static void blk_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
 
                 if (trp && trp[0])
                         blk_reply_caller(b, trp, -LINUX_ENOSYS);
-                return;
+                break;
         }
         }
+
+kick:
+        /*
+         * Harvest may finish a job and submit the next segment, or free a
+         * slot for a pending job. Kick only after WAIT_IRQ is published.
+         * Timer / FLUSH / LOOKUP used to return without this pump and left
+         * need_kick set — the next submit then sat un-notified.
+         */
+        blk_pump(b);
 }
 
 static bool blk_idle(ipc_fsm_server_t *srv, void *ctx)
@@ -592,8 +795,9 @@ static bool blk_idle(ipc_fsm_server_t *srv, void *ctx)
         if (!b)
                 return false;
         progressed = blk_try_harvest(b);
-        if (progressed) {
-                blk_kick_pending(b);
+        if (progressed || (b->pending_head && b->n_active < BLK_DEPTH_K)
+            || b->need_kick) {
+                blk_pump(b);
                 return true;
         }
         if (b->st == BLK_ST_RW_WAIT_IRQ) {
@@ -605,27 +809,6 @@ static bool blk_idle(ipc_fsm_server_t *srv, void *ctx)
                 }
         }
         return false;
-}
-
-static void blk_irq_notify(void *arg)
-{
-        blk_inst_t *b = arg;
-
-        if (!b)
-                return;
-        if (b->st != BLK_ST_RW_WAIT_IRQ) {
-                atomic64_inc(&b->irq_dropped);
-                return;
-        }
-        if (atomic64_cas(&b->irq_posted, 0, 1) != 0) {
-                atomic64_inc(&b->irq_dropped);
-                return;
-        }
-        if (ipc_fsm_post_to_data(&b->fsm, BLK_MSG_IRQ_DONE, "q", (i64)0)
-            != REND_SUCCESS) {
-                atomic64_store(&b->irq_posted, 0);
-                atomic64_inc(&b->irq_dropped);
-        }
 }
 
 static void *vfs_blkdev_data_entry(void *arg)
@@ -667,8 +850,14 @@ static void *vfs_blkdev_data_entry(void *arg)
         }
 
         if (b->use_virtio) {
-                virtio_blk_set_completion_notify_dev(
-                        b->idx, blk_irq_notify, b);
+                if (virtio_blk_bind_irq_notify_dev(b->idx, b->fsm.data_thr,
+                                                   b->service_id,
+                                                   BLK_MSG_IRQ_DONE)
+                    != REND_SUCCESS) {
+                        pr_error("[VFS/blkdev] irq notify bind failed vd%u\n",
+                                 b->idx);
+                        return NULL;
+                }
                 virtio_blk_enable_irq_completion_dev(b->idx);
         }
 
@@ -796,6 +985,23 @@ int vfs_blkdev_ut_state(void)
 unsigned vfs_blkdev_ut_irq_dropped(void)
 {
         return (unsigned)g_blk[0].irq_dropped.counter;
+}
+
+unsigned vfs_blkdev_ut_peak_inflight(void)
+{
+        return g_blk[0].peak_inflight;
+}
+
+void vfs_blkdev_ut_reset_peak_inflight(void)
+{
+        g_blk[0].peak_inflight = g_blk[0].n_waiting;
+}
+
+unsigned vfs_blkdev_ut_interrupts_suppressed(void)
+{
+        if (!g_blk[0].use_virtio)
+                return 0;
+        return virtio_blk_interrupts_suppressed_dev(g_blk[0].idx) ? 1u : 0u;
 }
 
 DEFINE_INIT_LEVEL(vfs_backend_blkdev_init, 5);

@@ -83,6 +83,8 @@ Stop：最后一次该 listen 的 vfat umount，且无剩余 mount、路径不 b
 
 **窗口纪律**：单 job 一簇窗口。整簇对齐写可直接占窗口；另一簇的脏窗口必须先 `BLK_MSG_WRITE` 刷盘。不得在窗口仍 dirty 时 park。步进 **成功** 后先记 `step_done`，再刷脏窗口 / FAT 双副本，避免 BLK_DONE 后重入已完成的 parser。
 
+**簇缓存（S3）**：每实例 64 簇 LRU，键为簇号，目录簇与数据簇同一张表。`window_read` 在窗口未命中且未 dirty 时可从缓存填 scratch。dirty 窗口期间禁止换簇填 scratch。窗口 dirty 立刻逐出该簇；写盘完成与 FAT 表写分别逐出该簇 / 全表。需求读与预取完成只在 `cache_gen` 未变时插入。预取作业（`VFS_FAT32_OP_PREFETCH`）自成 slot，回复只填缓存、不回 caller；在飞上限 W=4；缓存满则不发。
+
 ---
 
 ## 3. 消息码（入站 → 数据线程）
@@ -158,3 +160,4 @@ FAT 链跳转走 boot 时装入的 `fat_cache`；分配/释放簇改 cache 并�
 - [x] 单 nest send 串行（`send_owner`）  
 - [x] 显式步进 FSM；单簇窗口；缺簇后续跑游标  
 - [x] WRITE/TRUNC/FLUSH/CREATE/MKDIR/UNLINK 同为可恢复 job；脏窗口 nest `BLK_MSG_WRITE`  
+- [x] 簇缓存 + 链上预取；dirty 窗口不换簇；写路径先逐出  

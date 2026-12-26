@@ -36,6 +36,18 @@
 
 extern struct Port_Table *global_port_table;
 
+#define FAT_CCACHE_SLOTS 64u
+#define FAT_PREFETCH_W   4u
+#define FAT_CC_NIL       0xffffu
+
+typedef struct fat_cc_ent {
+        u32 clus;
+        u8 *data;
+        u16 prev;
+        u16 next;
+        bool used;
+} fat_cc_ent_t;
+
 typedef struct vfs_fat32_inst {
         u32 idx;
         char fat_listen[PORT_NAME_LEN_MAX];
@@ -57,12 +69,16 @@ typedef struct vfs_fat32_inst {
         struct vfs_fat32_job *jobs;
         struct vfs_fat32_job *send_owner;
         struct vfs_fat32_job *io_job;
+        fat_cc_ent_t cc[FAT_CCACHE_SLOTS];
+        u16 cc_head;
+        u16 cc_tail;
+        u32 cc_n;
+        u32 cache_gen;
         volatile bool data_exited;
         volatile bool control_exited;
 } vfs_fat32_inst_t;
 
 static vfs_fat32_inst_t g_fat[VFS_DISK_MAX];
-
 
 bool vfs_fat32_boot_ready_dev(u32 dev)
 {
@@ -105,8 +121,7 @@ static i64 vfs_fat32_boot_blk_read(u64 offset, void *buf, u64 len, void *ctx)
 
         if (!f || !buf || !virtio_blk_present_dev(f->idx))
                 return -LINUX_ENODEV;
-        size = virtio_blk_capacity_sectors_dev(f->idx)
-               * VIRTIO_BLK_SECTOR_SIZE;
+        size = virtio_blk_capacity_sectors_dev(f->idx) * VIRTIO_BLK_SECTOR_SIZE;
         if (offset >= size)
                 return 0;
         if (len > size - offset)
@@ -161,6 +176,7 @@ enum vfs_fat32_op {
         VFS_FAT32_OP_CREATE,
         VFS_FAT32_OP_MKDIR,
         VFS_FAT32_OP_UNLINK,
+        VFS_FAT32_OP_PREFETCH,
 };
 
 enum vfs_fat32_io {
@@ -207,6 +223,8 @@ typedef struct vfs_fat32_job {
         fat32_step_t walk;
         ipc_rpc_nest_tx_t nest;
         fsm_hang_timeout_t hang;
+        u32 prefetch_clus;
+        u32 cache_gen;
 } vfs_fat32_job_t;
 
 static vfs_fat32_job_t *vfs_fat32_job_alloc(void)
@@ -314,10 +332,243 @@ static void vfs_fat32_complete(vfs_fat32_job_t *j, i64 result)
                 vfs_fat32_reply(f, reply, result);
 }
 
+static void fat_cc_init(vfs_fat32_inst_t *f)
+{
+        unsigned i;
+
+        if (!f)
+                return;
+        f->cc_head = FAT_CC_NIL;
+        f->cc_tail = FAT_CC_NIL;
+        f->cc_n = 0;
+        f->cache_gen = 1;
+        for (i = 0; i < FAT_CCACHE_SLOTS; i++) {
+                f->cc[i].clus = 0;
+                f->cc[i].data = NULL;
+                f->cc[i].prev = FAT_CC_NIL;
+                f->cc[i].next = FAT_CC_NIL;
+                f->cc[i].used = false;
+        }
+}
+
+static void fat_cc_free(vfs_fat32_inst_t *f)
+{
+        struct allocator *a = percpu(kallocator);
+        unsigned i;
+
+        if (!f)
+                return;
+        for (i = 0; i < FAT_CCACHE_SLOTS; i++) {
+                if (f->cc[i].data && a && a->m_free)
+                        a->m_free(a, f->cc[i].data);
+                f->cc[i].data = NULL;
+                f->cc[i].used = false;
+        }
+        f->cc_head = FAT_CC_NIL;
+        f->cc_tail = FAT_CC_NIL;
+        f->cc_n = 0;
+}
+
+static void fat_cc_unlink(vfs_fat32_inst_t *f, u16 i)
+{
+        fat_cc_ent_t *e = &f->cc[i];
+
+        if (e->prev != FAT_CC_NIL)
+                f->cc[e->prev].next = e->next;
+        else
+                f->cc_head = e->next;
+        if (e->next != FAT_CC_NIL)
+                f->cc[e->next].prev = e->prev;
+        else
+                f->cc_tail = e->prev;
+        e->prev = FAT_CC_NIL;
+        e->next = FAT_CC_NIL;
+}
+
+static void fat_cc_push_head(vfs_fat32_inst_t *f, u16 i)
+{
+        fat_cc_ent_t *e = &f->cc[i];
+
+        e->prev = FAT_CC_NIL;
+        e->next = f->cc_head;
+        if (f->cc_head != FAT_CC_NIL)
+                f->cc[f->cc_head].prev = i;
+        f->cc_head = i;
+        if (f->cc_tail == FAT_CC_NIL)
+                f->cc_tail = i;
+}
+
+static int fat_cc_find(vfs_fat32_inst_t *f, u32 clus)
+{
+        unsigned i;
+
+        if (!f || clus < 2)
+                return -1;
+        for (i = 0; i < FAT_CCACHE_SLOTS; i++) {
+                if (f->cc[i].used && f->cc[i].clus == clus)
+                        return (int)i;
+        }
+        return -1;
+}
+
+static void fat_cc_touch(vfs_fat32_inst_t *f, u16 i)
+{
+        if (f->cc_head == i)
+                return;
+        fat_cc_unlink(f, i);
+        fat_cc_push_head(f, i);
+}
+
+static void fat_cc_drop(vfs_fat32_inst_t *f, u32 clus)
+{
+        int i = fat_cc_find(f, clus);
+
+        if (i < 0)
+                return;
+        fat_cc_unlink(f, (u16)i);
+        f->cc[i].used = false;
+        f->cc[i].clus = 0;
+        if (f->cc_n)
+                f->cc_n--;
+}
+
+static void fat_cc_drop_all(vfs_fat32_inst_t *f)
+{
+        unsigned i;
+
+        if (!f)
+                return;
+        for (i = 0; i < FAT_CCACHE_SLOTS; i++) {
+                f->cc[i].used = false;
+                f->cc[i].clus = 0;
+                f->cc[i].prev = FAT_CC_NIL;
+                f->cc[i].next = FAT_CC_NIL;
+        }
+        f->cc_head = FAT_CC_NIL;
+        f->cc_tail = FAT_CC_NIL;
+        f->cc_n = 0;
+        f->cache_gen++;
+}
+
+static bool fat_cc_insert(vfs_fat32_inst_t *f, u32 clus, const u8 *src)
+{
+        struct allocator *a = percpu(kallocator);
+        u32 bpc;
+        int found;
+        u16 i;
+
+        if (!f || !f->fs || !src || clus < 2)
+                return false;
+        bpc = fat32_rofs_bpc(f->fs);
+        if (bpc == 0)
+                return false;
+        found = fat_cc_find(f, clus);
+        if (found >= 0) {
+                memcpy(f->cc[found].data, src, bpc);
+                fat_cc_touch(f, (u16)found);
+                return true;
+        }
+        if (f->cc_n >= FAT_CCACHE_SLOTS) {
+                if (f->cc_tail == FAT_CC_NIL)
+                        return false;
+                i = f->cc_tail;
+                fat_cc_unlink(f, i);
+                f->cc[i].used = false;
+                f->cc_n--;
+        } else {
+                for (i = 0; i < FAT_CCACHE_SLOTS; i++) {
+                        if (!f->cc[i].used)
+                                break;
+                }
+                if (i >= FAT_CCACHE_SLOTS)
+                        return false;
+        }
+        if (!f->cc[i].data) {
+                if (!a || !a->m_alloc)
+                        return false;
+                f->cc[i].data = a->m_alloc(a, bpc);
+                if (!f->cc[i].data)
+                        return false;
+        }
+        memcpy(f->cc[i].data, src, bpc);
+        f->cc[i].clus = clus;
+        f->cc[i].used = true;
+        fat_cc_push_head(f, i);
+        f->cc_n++;
+        return true;
+}
+
+static bool fat_cc_copy(vfs_fat32_inst_t *f, u32 clus, u8 *dst)
+{
+        int i = fat_cc_find(f, clus);
+        u32 bpc;
+
+        if (i < 0 || !dst || !f->fs)
+                return false;
+        bpc = fat32_rofs_bpc(f->fs);
+        memcpy(dst, f->cc[i].data, bpc);
+        fat_cc_touch(f, (u16)i);
+        return true;
+}
+
+static unsigned fat_prefetch_inflight(vfs_fat32_inst_t *f)
+{
+        vfs_fat32_job_t *j;
+        unsigned n = 0;
+
+        if (!f)
+                return 0;
+        for (j = f->jobs; j; j = j->next) {
+                if (j->op == VFS_FAT32_OP_PREFETCH)
+                        n++;
+        }
+        return n;
+}
+
+static bool fat_clus_busy(vfs_fat32_inst_t *f, u32 clus)
+{
+        vfs_fat32_job_t *j;
+
+        if (!f)
+                return false;
+        if (fat_cc_find(f, clus) >= 0)
+                return true;
+        for (j = f->jobs; j; j = j->next) {
+                if (j->op == VFS_FAT32_OP_PREFETCH && j->prefetch_clus == clus)
+                        return true;
+                /* A demand READ already owns this cluster's blk round trip. */
+                if (j->op != VFS_FAT32_OP_PREFETCH
+                    && j->io == VFS_FAT32_IO_READ
+                    && (j->state == FAT_ST_WAIT_BLK
+                        || j->state == FAT_ST_WAIT_BLK_SEND)
+                    && fat32_rofs_byte_clus(f->fs, j->blk_off) == clus)
+                        return true;
+        }
+        return false;
+}
+
+static void fat_prefetch_after(vfs_fat32_inst_t *f, u32 clus);
+static void fat_prefetch_done(vfs_fat32_job_t *j, i64 nested_result);
+
+static void fat_cc_invalidate_off(vfs_fat32_inst_t *f, u64 off)
+{
+        u32 clus;
+
+        if (!f || !f->fs)
+                return;
+        clus = fat32_rofs_byte_clus(f->fs, off);
+        if (clus < 2)
+                return;
+        fat_cc_drop(f, clus);
+        f->cache_gen++;
+}
+
 static i64 vfs_fat32_window_read(u64 offset, void *buf, u64 len, void *ctx)
 {
         vfs_fat32_inst_t *f = ctx;
         vfs_fat32_job_t *j = f ? f->io_job : NULL;
+        u32 clus;
+        u64 clus_off;
 
         if (!j || !buf || !j->scratch || j->bpc == 0)
                 return -LINUX_EINVAL;
@@ -325,6 +576,25 @@ static i64 vfs_fat32_window_read(u64 offset, void *buf, u64 len, void *ctx)
                 return -LINUX_EINVAL;
         if (j->clus_len != 0 && offset >= j->clus_off
             && offset + len <= j->clus_off + j->clus_len) {
+                memcpy(buf, j->scratch + (offset - j->clus_off), (size_t)len);
+                return (i64)len;
+        }
+        /*
+         * A dirty window owns scratch until it is flushed. Filling another
+         * cluster here — including from the cluster cache — would overwrite
+         * the unwritten bytes and retarget clus_off.
+         */
+        if (j->dirty) {
+                j->miss = true;
+                j->miss_off = offset;
+                return -LINUX_EAGAIN;
+        }
+        clus = fat32_rofs_byte_clus(f->fs, offset);
+        clus_off = fat32_rofs_clus_offset(f->fs, clus);
+        if (clus >= 2 && offset + len <= clus_off + j->bpc
+            && fat_cc_copy(f, clus, j->scratch)) {
+                j->clus_off = clus_off;
+                j->clus_len = j->bpc;
                 memcpy(buf, j->scratch + (offset - j->clus_off), (size_t)len);
                 return (i64)len;
         }
@@ -349,6 +619,9 @@ static i64 vfs_fat32_window_write(u64 offset, const void *buf, u64 len,
             && offset + len <= j->clus_off + j->clus_len) {
                 memcpy(j->scratch + (offset - j->clus_off), buf, (size_t)len);
                 j->dirty = true;
+                /* Other jobs must not serve the pre-write cluster from cache.
+                 */
+                fat_cc_invalidate_off(f, j->clus_off);
                 return (i64)len;
         }
         /*
@@ -364,6 +637,7 @@ static i64 vfs_fat32_window_write(u64 offset, const void *buf, u64 len,
                 j->clus_off = offset;
                 j->clus_len = bpc;
                 j->dirty = true;
+                fat_cc_invalidate_off(f, offset);
                 return (i64)len;
         }
         j->miss = true;
@@ -447,6 +721,79 @@ static void vfs_fat32_commit_filled_slot(vfs_fat32_job_t *j)
 
 static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result);
 static bool vfs_fat32_retry_sends(vfs_fat32_inst_t *f);
+static bool vfs_fat32_ensure_scratch(vfs_fat32_job_t *j);
+static error_t vfs_fat32_issue_blk(vfs_fat32_job_t *j);
+static void fat_prefetch_start(vfs_fat32_inst_t *f, u32 clus);
+
+static void fat_prefetch_done(vfs_fat32_job_t *j, i64 nested_result)
+{
+        vfs_fat32_inst_t *f;
+
+        if (!j)
+                return;
+        f = j->inst;
+        fsm_hang_timeout_cancel(&j->hang);
+        ipc_rpc_nest_tx_clear(&j->nest);
+        if (f && f->send_owner == j)
+                f->send_owner = NULL;
+        if (f && nested_result >= 0 && (u64)nested_result == j->blk_len
+            && j->scratch && j->cache_gen == f->cache_gen
+            && f->cc_n < FAT_CCACHE_SLOTS)
+                (void)fat_cc_insert(f, j->prefetch_clus, j->scratch);
+        vfs_fat32_jobs_del(j);
+        vfs_fat32_job_free(j);
+}
+
+static void fat_prefetch_start(vfs_fat32_inst_t *f, u32 clus)
+{
+        vfs_fat32_job_t *j;
+        error_t e;
+
+        if (!f || !f->fs || clus < 2 || fat_clus_busy(f, clus))
+                return;
+        if (fat_prefetch_inflight(f) >= FAT_PREFETCH_W)
+                return;
+        if (f->cc_n >= FAT_CCACHE_SLOTS)
+                return;
+        j = vfs_fat32_job_alloc();
+        if (!j)
+                return;
+        j->inst = f;
+        j->op = VFS_FAT32_OP_PREFETCH;
+        j->io = VFS_FAT32_IO_READ;
+        j->bpc = fat32_rofs_bpc(f->fs);
+        j->prefetch_clus = clus;
+        j->cache_gen = f->cache_gen;
+        j->blk_off = fat32_rofs_clus_offset(f->fs, clus);
+        j->blk_len = j->bpc;
+        if (!vfs_fat32_ensure_scratch(j) || j->blk_len == 0) {
+                vfs_fat32_job_free(j);
+                return;
+        }
+        vfs_fat32_jobs_add(j);
+        e = vfs_fat32_issue_blk(j);
+        if (e != REND_SUCCESS && e != -E_REND_AGAIN) {
+                vfs_fat32_jobs_del(j);
+                vfs_fat32_job_free(j);
+        }
+}
+
+static void fat_prefetch_after(vfs_fat32_inst_t *f, u32 clus)
+{
+        unsigned i;
+        u32 next = 0;
+
+        if (!f || !f->fs || clus < 2)
+                return;
+        for (i = 0; i < FAT_PREFETCH_W; i++) {
+                if (fat32_rofs_fat_next(f->fs, clus, &next) < 0)
+                        return;
+                if (fat32_rofs_clus_is_eoc(next))
+                        return;
+                clus = next;
+                fat_prefetch_start(f, clus);
+        }
+}
 
 static error_t vfs_fat32_issue_blk(vfs_fat32_job_t *j)
 {
@@ -454,8 +801,11 @@ static error_t vfs_fat32_issue_blk(vfs_fat32_job_t *j)
         void *slot_buf = j->scratch;
         u32 opc = (j->io == VFS_FAT32_IO_READ) ? BLK_MSG_READ : BLK_MSG_WRITE;
 
-        if (j->inst->send_owner && j->inst->send_owner != j)
+        if (j->inst->send_owner && j->inst->send_owner != j) {
+                j->state = FAT_ST_WAIT_BLK_SEND;
+                vfs_fat32_arm_wait_hang(j, "fat WAIT_BLK_SEND");
                 return -E_REND_AGAIN;
+        }
 
         if (!j->inst->blk_data_thr || !j->inst->blk_service_id)
                 return -E_RENDEZVOS;
@@ -515,13 +865,25 @@ static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result)
                                                                -LINUX_EIO);
                         return;
                 }
-                if (j->io == VFS_FAT32_IO_READ)
+                if (j->io == VFS_FAT32_IO_READ) {
+                        u32 clus;
+
                         vfs_fat32_commit_filled_slot(j);
-                else if (j->io == VFS_FAT32_IO_WIN)
+                        clus = fat32_rofs_byte_clus(j->inst->fs, j->blk_off);
+                        if (clus >= 2 && j->scratch
+                            && j->cache_gen == j->inst->cache_gen)
+                                (void)fat_cc_insert(j->inst, clus, j->scratch);
+                        fat_prefetch_after(j->inst, clus);
+                } else if (j->io == VFS_FAT32_IO_WIN) {
                         j->dirty = false;
-                else if (j->io == VFS_FAT32_IO_FAT) {
+                        fat_cc_drop(j->inst,
+                                    fat32_rofs_byte_clus(j->inst->fs,
+                                                         j->blk_off));
+                        j->inst->cache_gen++;
+                } else if (j->io == VFS_FAT32_IO_FAT) {
                         u64 chunk = j->blk_len;
 
+                        fat_cc_drop_all(j->inst);
                         j->fat_pos += chunk;
                         if (j->fat_pos >= fat32_rofs_fat_bytes(j->inst->fs)) {
                                 j->fat_pos = 0;
@@ -578,6 +940,7 @@ static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result)
                 j->io = VFS_FAT32_IO_WIN;
                 j->blk_off = j->clus_off;
                 j->blk_len = j->clus_len;
+                fat_cc_invalidate_off(j->inst, j->blk_off);
                 e = vfs_fat32_issue_blk(j);
                 if (e == REND_SUCCESS || e == -E_REND_AGAIN)
                         return;
@@ -588,6 +951,7 @@ static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result)
                 if (j->miss) {
                         j->io = VFS_FAT32_IO_READ;
                         vfs_fat32_prepare_miss_slot(j);
+                        j->cache_gen = j->inst->cache_gen;
                         e = vfs_fat32_issue_blk(j);
                         if (e == REND_SUCCESS || e == -E_REND_AGAIN)
                                 return;
@@ -606,8 +970,7 @@ static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result)
                 u64 fat_bytes = fat32_rofs_fat_bytes(j->inst->fs);
                 u32 fats = fat32_rofs_fats(j->inst->fs);
                 u64 chunk;
-                const u8 *cache =
-                        (const u8 *)fat32_rofs_fat_cache(j->inst->fs);
+                const u8 *cache = (const u8 *)fat32_rofs_fat_cache(j->inst->fs);
 
                 if (j->fat_copy >= fats) {
                         fat32_rofs_fat_mark_clean(j->inst->fs);
@@ -616,6 +979,7 @@ static void vfs_fat32_progress(vfs_fat32_job_t *j, i64 nested_result)
                         if (chunk > fat_bytes - j->fat_pos)
                                 chunk = fat_bytes - j->fat_pos;
                         memcpy(j->scratch, cache + j->fat_pos, (size_t)chunk);
+                        fat_cc_drop_all(j->inst);
                         j->io = VFS_FAT32_IO_FAT;
                         j->blk_off = fat32_rofs_fat_off(j->inst->fs)
                                      + (u64)j->fat_copy * fat_bytes
@@ -647,21 +1011,46 @@ static void vfs_fat32_start_job(vfs_fat32_job_t *j)
 static bool vfs_fat32_retry_sends(vfs_fat32_inst_t *f)
 {
         vfs_fat32_job_t *j;
+        vfs_fat32_job_t *next;
         error_t e;
+        bool progressed = false;
 
         if (!f)
                 return false;
         j = f->send_owner;
-        if (!j || j->state != FAT_ST_WAIT_BLK_SEND)
-                return false;
-        e = ipc_rpc_nest_tx_retry_send(&j->nest);
-        if (e == REND_SUCCESS) {
-                f->send_owner = NULL;
-                j->state = FAT_ST_WAIT_BLK;
-                vfs_fat32_arm_wait_hang(j, "fat WAIT_BLK");
-                return true;
+        if (j && j->state == FAT_ST_WAIT_BLK_SEND) {
+                e = ipc_rpc_nest_tx_retry_send(&j->nest);
+                if (e == REND_SUCCESS) {
+                        f->send_owner = NULL;
+                        j->state = FAT_ST_WAIT_BLK;
+                        vfs_fat32_arm_wait_hang(j, "fat WAIT_BLK");
+                        progressed = true;
+                } else {
+                        return false;
+                }
         }
-        return false;
+        /*
+         * Depth K only helps if parked nest sends leave one-at-a-time.
+         * Keep issuing until the send slot returns AGAIN.
+         */
+        for (j = f->jobs; j; j = next) {
+                next = j->next;
+                if (j->state != FAT_ST_WAIT_BLK_SEND)
+                        continue;
+                e = vfs_fat32_issue_blk(j);
+                if (e == REND_SUCCESS) {
+                        progressed = true;
+                        continue;
+                }
+                if (e == -E_REND_AGAIN)
+                        return progressed;
+                if (j->op == VFS_FAT32_OP_PREFETCH)
+                        fat_prefetch_done(j, -LINUX_EIO);
+                else
+                        vfs_fat32_complete(j, -LINUX_EIO);
+                progressed = true;
+        }
+        return progressed;
 }
 
 static void fat_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
@@ -707,7 +1096,10 @@ static void fat_dispatch(ipc_fsm_server_t *srv, void *ctx, Message_t *msg,
                 if (j->state != FAT_ST_WAIT_BLK
                     && j->state != FAT_ST_WAIT_BLK_SEND)
                         return;
-                vfs_fat32_progress(j, nest_res);
+                if (j->op == VFS_FAT32_OP_PREFETCH)
+                        fat_prefetch_done(j, nest_res);
+                else
+                        vfs_fat32_progress(j, nest_res);
                 (void)vfs_fat32_retry_sends(f);
                 return;
         }
@@ -1064,6 +1456,7 @@ static void *vfs_fat32_data_entry(void *arg)
         }
         f->send_owner = NULL;
         f->io_job = NULL;
+        fat_cc_free(f);
 
         if (f->fs) {
                 fat32_rofs_close(f->fs);
@@ -1121,7 +1514,8 @@ static bool vfs_fat32_caller_is_vfs_data(void)
         return vfs && self == vfs;
 }
 
-/* Drop thread refs after a completed stop. Listen must already be unregistered. */
+/* Drop thread refs after a completed stop. Listen must already be unregistered.
+ */
 static void vfs_fat32_reap_stopped(vfs_fat32_inst_t *f)
 {
         if (!f)
@@ -1138,9 +1532,8 @@ static void vfs_fat32_reap_stopped(vfs_fat32_inst_t *f)
         if (vfs_fat32_caller_is_vfs_data()) {
                 (void)vfs_backend_unregister(f->fat_listen);
         } else {
-                (void)vfs_backend_ipc_register(f->fat_listen, "", 0,
-                                               VFS_BACKEND_REG_UNREGISTER,
-                                               NULL);
+                (void)vfs_backend_ipc_register(
+                        f->fat_listen, "", 0, VFS_BACKEND_REG_UNREGISTER, NULL);
         }
         if (f->data_ptr) {
                 ref_put(&f->data_ptr->refcount, free_thread_ref);
@@ -1237,15 +1630,12 @@ void vfs_fat32_ensure_started_dev(u32 dev)
 
         /* Previous stop must finish before the listen name can be reused. */
         spins = 0;
-        while ((f->data_ptr || f->control_ptr)
-               && !vfs_fat32_threads_exited(f)
+        while ((f->data_ptr || f->control_ptr) && !vfs_fat32_threads_exited(f)
                && ++spins < 10000000u) {
                 schedule(percpu(core_tm));
         }
-        if ((f->data_ptr || f->control_ptr)
-            && !vfs_fat32_threads_exited(f)) {
-                pr_error("[VFS/fat32] previous vd%u stop still running\n",
-                         dev);
+        if ((f->data_ptr || f->control_ptr) && !vfs_fat32_threads_exited(f)) {
+                pr_error("[VFS/fat32] previous vd%u stop still running\n", dev);
                 f->start_lock = 0;
                 return;
         }
@@ -1260,6 +1650,7 @@ void vfs_fat32_ensure_started_dev(u32 dev)
         }
 
         memset(f, 0, sizeof(*f));
+        fat_cc_init(f);
         f->idx = dev;
         f->start_lock = 1;
         strncpy(f->fat_listen, fat_listen, sizeof(f->fat_listen) - 1);
@@ -1379,8 +1770,8 @@ void vfs_fat32_stop_listen(const char *listen)
          * abandon the flush job mid-blk-round-trip.
          */
         if (f->fsm.data_thr) {
-                (void)ipc_fsm_post_to_data(&f->fsm, FAT_MSG_FLUSH, "pt",
-                                           (void *)0, (char *)NULL);
+                (void)ipc_fsm_post_to_data(
+                        &f->fsm, FAT_MSG_FLUSH, "pt", (void *)0, (char *)NULL);
         }
         while (f->fs && fat32_rofs_fat_dirty(f->fs) && !f->data_exited
                && ++spins < 10000000u) {
@@ -1389,6 +1780,15 @@ void vfs_fat32_stop_listen(const char *listen)
         if (f->fs && fat32_rofs_fat_dirty(f->fs)) {
                 pr_error("[VFS/fat32] vd%u stop: fat cache still dirty\n",
                          f->idx);
+        }
+        /*
+         * Prefetch jobs keep blk DMA into their scratch after the user
+         * FLUSH returns. Drain them before the data loop exits and frees
+         * those buffers.
+         */
+        spins = 0;
+        while (f->jobs && !f->data_exited && ++spins < 10000000u) {
+                schedule(percpu(core_tm));
         }
 
         /*
@@ -1402,8 +1802,8 @@ void vfs_fat32_stop_listen(const char *listen)
         f->fsm.stop = true;
         f->boot_ready_flag = false;
         if (f->fsm.data_thr) {
-                (void)ipc_fsm_post_to_data(&f->fsm, FAT_MSG_FLUSH, "pt",
-                                           (void *)0, (char *)NULL);
+                (void)ipc_fsm_post_to_data(
+                        &f->fsm, FAT_MSG_FLUSH, "pt", (void *)0, (char *)NULL);
         }
         if (global_port_table) {
                 (void)unregister_named_port(global_port_table, f->fat_listen);
@@ -1458,8 +1858,8 @@ static void vfs_fat32_stop_run_slot(vfs_fat32_stop_slot_t *s)
 {
         vfs_fat32_stop_listen(s->listen);
         s->listen[0] = '\0';
-        (void)atomic64_cas(&s->state, VFS_FAT32_STOP_TAKEN,
-                           VFS_FAT32_STOP_IDLE);
+        (void)atomic64_cas(
+                &s->state, VFS_FAT32_STOP_TAKEN, VFS_FAT32_STOP_IDLE);
 }
 
 static void vfs_fat32_stop_drain_inline(void)
@@ -1471,7 +1871,8 @@ static void vfs_fat32_stop_drain_inline(void)
         for (i = 0; i < VFS_FAT32_STOP_RING; i++) {
                 vfs_fat32_stop_slot_t *s = &g_stop_ring[i];
 
-                if (atomic64_cas(&s->state, VFS_FAT32_STOP_QUEUED,
+                if (atomic64_cas(&s->state,
+                                 VFS_FAT32_STOP_QUEUED,
                                  VFS_FAT32_STOP_TAKEN)
                     == VFS_FAT32_STOP_QUEUED)
                         vfs_fat32_stop_run_slot(s);
@@ -1489,7 +1890,8 @@ static void *vfs_fat32_stop_reaper(void *arg)
                 for (i = 0; i < VFS_FAT32_STOP_RING; i++) {
                         vfs_fat32_stop_slot_t *s = &g_stop_ring[i];
 
-                        if (atomic64_cas(&s->state, VFS_FAT32_STOP_QUEUED,
+                        if (atomic64_cas(&s->state,
+                                         VFS_FAT32_STOP_QUEUED,
                                          VFS_FAT32_STOP_TAKEN)
                             != VFS_FAT32_STOP_QUEUED)
                                 continue;
@@ -1509,7 +1911,8 @@ static void *vfs_fat32_stop_reaper(void *arg)
                 for (i = 0; i < VFS_FAT32_STOP_RING; i++) {
                         vfs_fat32_stop_slot_t *s = &g_stop_ring[i];
 
-                        if (atomic64_cas(&s->state, VFS_FAT32_STOP_QUEUED,
+                        if (atomic64_cas(&s->state,
+                                         VFS_FAT32_STOP_QUEUED,
                                          VFS_FAT32_STOP_TAKEN)
                             == VFS_FAT32_STOP_QUEUED) {
                                 vfs_fat32_stop_run_slot(s);
@@ -1560,7 +1963,8 @@ error_t vfs_fat32_stop_listen_async(const char *listen)
                         continue;
                 strncpy(s->listen, listen, sizeof(s->listen) - 1);
                 s->listen[sizeof(s->listen) - 1] = '\0';
-                if (atomic64_cas(&s->state, VFS_FAT32_STOP_IDLE,
+                if (atomic64_cas(&s->state,
+                                 VFS_FAT32_STOP_IDLE,
                                  VFS_FAT32_STOP_QUEUED)
                     == VFS_FAT32_STOP_IDLE) {
                         enq = true;
@@ -1584,8 +1988,11 @@ error_t vfs_fat32_stop_listen_async(const char *listen)
                 Task_Manager *tm = task_manager_for_cpu(VFS_SERVICE_CPU_ID);
 
                 if (!tm
-                    || gen_thread_from_func(NULL, vfs_fat32_stop_reaper,
-                                            "vfs_fat_stop", tm, NULL)
+                    || gen_thread_from_func(NULL,
+                                            vfs_fat32_stop_reaper,
+                                            "vfs_fat_stop",
+                                            tm,
+                                            NULL)
                                != REND_SUCCESS) {
                         (void)atomic64_cas(&g_stop_reaper_live, 1, 0);
                         pr_error("[VFS/fat32] reaper spawn failed\n");
@@ -1599,7 +2006,8 @@ error_t vfs_fat32_stop_listen_async(const char *listen)
 
 static void vfs_backend_fat32_init(void)
 {
-        /* Device (blk) comes up at DEFINE_INIT. FAT starts on first vfat mount. */
+        /* Device (blk) comes up at DEFINE_INIT. FAT starts on first vfat mount.
+         */
 }
 
 error_t vfs_fat32_ut_inject(u32 opcode, const char *fmt, ...)

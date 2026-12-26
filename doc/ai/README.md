@@ -17,6 +17,7 @@ This folder stores persistent AI collaboration artifacts for the whole repositor
 - `INVARIANTS.md`: runtime/design invariants that must stay true.
 - `DECISIONS.md`: short architecture/design decision log (ADR-lite).
 - **`IPC_MESSAGE.md`: kmsg/TLV envelope + ⚠️ §Message ownership — the truth source for message ref relay** (who owns a `Message_t` at each transition, which ref-release function matches which object type, `thread_lookup_port` returning an owning ref, nest-token reply routing). Read it before touching any send/recv site; `CLAUDE.md` §2.8/§3.6 are only its derived summary.
+- **`IRQ_NOTIFY_REENTRY.md`: device IRQ as a core notify source + per-CPU IRQ reentry gate** (defer IRQ alloc/send while this CPU is inside a gated section; deferred deliver on outermost leave).
 - **Port naming (compat):** [`../linux_compat/protocols/PORT_NAMING.md`](../linux_compat/protocols/PORT_NAMING.md).
 - `TEST_MATRIX.md`: minimum tests by change type.
 - **Linux compat verification log**: [`../linux_compat/CROSS_ARCH_VERIFICATION_LOG.md`](../linux_compat/CROSS_ARCH_VERIFICATION_LOG.md) (paired x86_64/aarch64 runs).
@@ -27,7 +28,7 @@ This folder stores persistent AI collaboration artifacts for the whole repositor
 - `SYSCALL_IMPLEMENTATION_STATUS.md`: syscall 实现进展原始记录（论文素材：约束、妥协、伪实现）。
 - ⚠️ `SYSCALL_QUICK_REFERENCE.md` **stale**（顶栏 2026-05-17，"已实现 16 个 syscall"）— 现状真源是 [`../linux_compat/NEXT_PLAN.md`](../linux_compat/NEXT_PLAN.md) / `PROGRESS.md`。归档候选，勿当现状读。
 - ⚠️ `AI_DOCS_UPDATE_SUMMARY.md`: one-time record of a past doc-restructure. Archive candidate; not policy.
-- `archive/`: superseded / archived AI docs (see `archive/README.md`).
+- `archive/`: superseded / archived AI docs (see `archive/README.md`). Includes the old root-level `memory/` notes (`debugging_lessons.md`, `core_initcall_mechanism.md`).
 
 ## Workflow
 

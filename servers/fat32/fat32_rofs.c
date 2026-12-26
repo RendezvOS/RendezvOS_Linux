@@ -761,6 +761,18 @@ u64 fat32_rofs_clus_offset(const fat32_rofs_t *fs, u32 clus)
         return (u64)fat32_clus_to_sec(fs, clus) * fs->bps;
 }
 
+u32 fat32_rofs_byte_clus(const fat32_rofs_t *fs, u64 off)
+{
+        if (!fs || fs->bpc == 0 || off < fs->data_off)
+                return 0;
+        return 2u + (u32)((off - fs->data_off) / fs->bpc);
+}
+
+bool fat32_rofs_clus_is_eoc(u32 clus)
+{
+        return fat32_clus_eof(clus);
+}
+
 i64 fat32_rofs_fat_next(fat32_rofs_t *fs, u32 clus, u32 *next_out)
 {
         if (!fs || !fs->fat_cache)

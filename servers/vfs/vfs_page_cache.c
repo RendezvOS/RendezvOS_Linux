@@ -4,6 +4,7 @@
 #include "ramfs_layer.h"
 #include "vfs_backend.h"
 #include "vfs_backend_ipc.h"
+#include "vfs_mount.h"
 #include "vfs_slice_table.h"
 
 #include <common/dsa/list.h>
@@ -21,7 +22,9 @@
 #define VFS_PCACHE_MAX_CACHED (256u * 1024u)
 
 /* Upper-layer page_slice entry flag (not in core PAGE_SLICE_FLAG_*). */
-#define VFS_PCACHE_PAGE_DIRTY (1ULL << 2)
+#define VFS_PCACHE_PAGE_DIRTY   (1ULL << 2)
+#define VFS_PCACHE_PAGE_WB      (1ULL << 3) /* snapshot in flight */
+#define VFS_PCACHE_PAGE_REDIRTY (1ULL << 4) /* written again during WB */
 
 typedef struct vfs_pcache_entry {
         char path[VFS_PATH_MAX];
@@ -243,7 +246,13 @@ static bool vfs_pcache_flush_entry(vfs_pcache_entry_t *ent)
         if (!(ent->backend_caps & VFS_BACKEND_CAP_WRITE_SOURCE)
             || !(ent->backend_caps & VFS_BACKEND_CAP_WRITE_CACHE)
             || !ent->storage) {
-                ent->dirty = false;
+                /*
+                 * Disk dirty pages are not copied here. Clearing dirty
+                 * without a nested FAT WRITE would drop the only copy.
+                 */
+                if (ent->dirty) {
+                        return false;
+                }
                 return true;
         }
 
@@ -290,9 +299,21 @@ static void vfs_pcache_destroy_entry(vfs_pcache_entry_t *ent)
 
 /* Best-effort flush then free (used by drop/reset). Eviction uses careful path.
  */
+static bool vfs_pcache_disk_ent(const vfs_pcache_entry_t *ent)
+{
+        return ent && (ent->backend_caps & VFS_BACKEND_CAP_WRITE_SOURCE)
+               && !(ent->backend_caps & VFS_BACKEND_CAP_WRITE_CACHE)
+               && !(ent->backend_caps & VFS_BACKEND_CAP_FLUSH_DROP);
+}
+
 static void vfs_pcache_free_entry(vfs_pcache_entry_t *ent)
 {
         if (!ent) {
+                return;
+        }
+
+        if (vfs_pcache_disk_ent(ent) && ent->dirty) {
+                /* Caller that must drop a deleted file uses discard. */
                 return;
         }
 
@@ -300,32 +321,57 @@ static void vfs_pcache_free_entry(vfs_pcache_entry_t *ent)
         vfs_pcache_destroy_entry(ent);
 }
 
+static bool vfs_pcache_try_evict_ent(vfs_pcache_entry_t *ent)
+{
+        if (!ent || !ent->valid) {
+                return false;
+        }
+        if (vfs_pcache_disk_ent(ent) && ent->dirty) {
+                return false;
+        }
+        if (ent->dirty && !vfs_pcache_flush_entry(ent)) {
+                return false;
+        }
+        vfs_pcache_destroy_entry(ent);
+        return true;
+}
+
 static void vfs_pcache_evict_one(void)
 {
         struct list_entry *node;
+        struct list_entry *n;
         vfs_pcache_entry_t *ent;
+        u32 guard = 0;
 
+        /*
+         * Disk dirty entries cannot be written back from this CPU path
+         * (VFS data thread must not nest-wait). Skip them; the soft max
+         * may be exceeded until fsync / periodic writeback.
+         */
         if (!list_empty(&vfs_pcache_inactive)) {
-                node = vfs_pcache_inactive.prev;
-        } else if (!list_empty(&vfs_pcache_active)) {
-                ent = list_entry(
-                        vfs_pcache_active.prev, vfs_pcache_entry_t, lru_node);
-                list_del_init(&ent->lru_node);
-                list_add_head(&ent->lru_node, &vfs_pcache_inactive);
-                node = vfs_pcache_inactive.prev;
-        } else {
-                return;
+                list_for_each_safe(node, n, &vfs_pcache_inactive)
+                {
+                        ent = list_entry(node, vfs_pcache_entry_t, lru_node);
+                        if (vfs_pcache_try_evict_ent(ent)) {
+                                return;
+                        }
+                        if (++guard > VFS_PCACHE_SOFT_MAX + 8u) {
+                                return;
+                        }
+                }
         }
-
-        ent = list_entry(node, vfs_pcache_entry_t, lru_node);
-        if (ent->dirty && !vfs_pcache_flush_entry(ent)) {
-                /* Keep dirty; rotate toward MRU so we try another victim next.
-                 */
-                list_del_init(&ent->lru_node);
-                list_add_head(&ent->lru_node, &vfs_pcache_active);
-                return;
+        if (!list_empty(&vfs_pcache_active)) {
+                list_for_each_safe(node, n, &vfs_pcache_active)
+                {
+                        ent = list_entry(node, vfs_pcache_entry_t, lru_node);
+                        if (vfs_pcache_try_evict_ent(ent)) {
+                                return;
+                        }
+                        if (++guard > (VFS_PCACHE_SOFT_MAX * 2u) + 8u) {
+                                return;
+                        }
+                }
         }
-        vfs_pcache_destroy_entry(ent);
 }
 
 void vfs_page_cache_reset(void)
@@ -369,6 +415,22 @@ void vfs_page_cache_drop(const char *path)
         ent = vfs_pcache_find(norm);
         if (ent) {
                 vfs_pcache_free_entry(ent);
+        }
+}
+
+void vfs_page_cache_discard(const char *path)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+
+        if (!path) {
+                return;
+        }
+
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (ent) {
+                vfs_pcache_destroy_entry(ent);
         }
 }
 
@@ -812,6 +874,7 @@ static void vfs_pcache_fill_page(vfs_pcache_entry_t *ent, u64 pgoff,
 
         pe = page_slice_lookup(ent->slice, pgoff);
         if (pe) {
+                /* Never replace a present page: it may hold dirty writes. */
                 vfs_pcache_touch_page(ent, pe);
                 return;
         }
@@ -864,9 +927,19 @@ void vfs_page_cache_fill_inode(const vfs_inode_t *ino, u64 offset,
         vfs_path_normalize(ino->path, norm, sizeof(norm));
         ent = vfs_pcache_find(norm);
         if (ent && ent->size != ino->size) {
-                /* Stale size (file truncated/resized elsewhere): recreate. */
-                vfs_pcache_free_entry(ent);
-                ent = NULL;
+                /*
+                 * Dirty disk data is newer than a stale LOOKUP size.
+                 * Recreating would drop the only copy of those pages.
+                 */
+                if (ent->dirty && ent->size >= ino->size) {
+                        /* keep */
+                } else if (ent->dirty) {
+                        return;
+                } else {
+                        /* Stale size (file truncated/resized elsewhere). */
+                        vfs_pcache_free_entry(ent);
+                        ent = NULL;
+                }
         }
         if (!ent) {
                 ent = vfs_pcache_alloc_slot(norm);
@@ -1080,6 +1153,9 @@ static i64 vfs_pcache_write_entry(vfs_pcache_entry_t *ent, u64 offset,
                        (const u8 *)buf + done,
                        chunk);
                 entry->flags |= VFS_PCACHE_PAGE_DIRTY;
+                if (entry->flags & VFS_PCACHE_PAGE_WB) {
+                        entry->flags |= VFS_PCACHE_PAGE_REDIRTY;
+                }
                 vfs_pcache_touch_page(ent, entry);
                 done += chunk;
         }
@@ -1160,4 +1236,483 @@ void vfs_page_cache_drop_backing(const vfs_inode_t *ino)
                 return;
         }
         vfs_page_cache_drop(ino->path);
+}
+
+bool vfs_page_cache_disk_inode(const vfs_inode_t *ino)
+{
+        if (!ino || ino->is_dir) {
+                return false;
+        }
+        return (ino->backend_caps & VFS_BACKEND_CAP_WRITE_SOURCE)
+               && !(ino->backend_caps & VFS_BACKEND_CAP_WRITE_CACHE)
+               && !(ino->backend_caps & VFS_BACKEND_CAP_FLUSH_DROP)
+               && vfs_inode_source_kva(ino) == 0;
+}
+
+static bool vfs_pcache_path_under(const char *path, const char *mount)
+{
+        u64 mlen;
+
+        if (!path) {
+                return false;
+        }
+        if (!mount || !mount[0] || vfs_path_equal(mount, "/")) {
+                return true;
+        }
+        mlen = strlen(mount);
+        if (strcmp_s(path, mount, VFS_PATH_MAX) == 0) {
+                return true;
+        }
+        if (mlen == 0 || strcmp_s(path, mount, (size_t)mlen) != 0) {
+                return false;
+        }
+        return path[mlen] == '/';
+}
+
+static vfs_pcache_entry_t *vfs_pcache_ensure_disk_slot(const vfs_inode_t *ino,
+                                                       u64 new_size)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+        u64 slice_size;
+
+        if (!ino || new_size == 0 || new_size > VFS_PCACHE_MAX_CACHED) {
+                return NULL;
+        }
+
+        vfs_path_normalize(ino->path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent) {
+                ent = vfs_pcache_alloc_slot(norm);
+                if (!ent) {
+                        return NULL;
+                }
+                ent->backend_caps = ino->backend_caps;
+                ent->storage = ino->storage;
+                ent->size = 0;
+                ent->dirty = false;
+        }
+
+        slice_size = new_size;
+        if (ent->size > slice_size) {
+                slice_size = ent->size;
+        }
+        if (!ent->slice) {
+                ent->slice = page_slice_create(0, (size_t)slice_size);
+                if (!ent->slice) {
+                        return NULL;
+                }
+                ent->size = slice_size;
+        } else if (slice_size > ent->size) {
+                if (page_slice_set_size(&ent->slice, slice_size)
+                    != REND_SUCCESS) {
+                        return NULL;
+                }
+                ent->size = slice_size;
+        }
+        if (ino->storage) {
+                ent->storage = ino->storage;
+        }
+        ent->backend_caps = ino->backend_caps;
+        return ent;
+}
+
+static error_t vfs_pcache_ensure_page(vfs_pcache_entry_t *ent, u64 pgoff)
+{
+        struct allocator *alloc = vfs_pcache_alloc();
+        struct page_slice_entry *pe;
+        vaddr page;
+        error_t err;
+
+        if (!ent || !ent->slice || !alloc || !alloc->m_alloc
+            || !alloc->m_free) {
+                return -E_REND_NO_MEM;
+        }
+        pe = page_slice_lookup(ent->slice, pgoff);
+        if (pe) {
+                return REND_SUCCESS;
+        }
+        page = (vaddr)alloc->m_alloc(alloc, PAGE_SIZE);
+        if (!page) {
+                return -E_REND_NO_MEM;
+        }
+        memset((void *)page, 0, PAGE_SIZE);
+        err = page_slice_insert_page(ent->slice, pgoff, page, 0);
+        if (err != REND_SUCCESS) {
+                alloc->m_free(alloc, (void *)page);
+                return err;
+        }
+        pe = page_slice_lookup(ent->slice, pgoff);
+        if (pe) {
+                INIT_LIST_HEAD(&pe->page_list_node);
+                vfs_pcache_page_link_inactive(ent, pe);
+        }
+        return REND_SUCCESS;
+}
+
+static bool vfs_pcache_range_covered(u64 start, u64 end, u64 wr_off, u64 wr_len)
+{
+        u64 wr_end;
+
+        if (end <= start) {
+                return true;
+        }
+        wr_end = wr_off + wr_len;
+        return wr_off <= start && wr_end >= end;
+}
+
+bool vfs_page_cache_write_page_ready(const vfs_inode_t *ino, u64 page_off,
+                                     u64 wr_off, u64 wr_len)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+        u64 page_end;
+        u64 disk_end;
+        u64 pgoff;
+
+        if (!ino) {
+                return false;
+        }
+        if (page_off >= ino->size) {
+                return true;
+        }
+
+        page_end = page_off + PAGE_SIZE;
+        disk_end = ino->size;
+        if (page_end > disk_end) {
+                page_end = disk_end;
+        }
+
+        vfs_path_normalize(ino->path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        pgoff = PAGE_SLICE_BYTE_TO_PGOFF(page_off);
+        if (ent && ent->slice && page_slice_lookup(ent->slice, pgoff)) {
+                return true;
+        }
+
+        /* Bytes that already exist on disk must be present or overwritten. */
+        return vfs_pcache_range_covered(page_off, page_end, wr_off, wr_len);
+}
+
+i64 vfs_page_cache_store_dirty(const vfs_inode_t *ino, u64 offset,
+                               const void *buf, u64 len)
+{
+        vfs_pcache_entry_t *ent;
+        u64 new_size;
+        u64 done = 0;
+        u64 old_size;
+
+        if (!ino || !buf) {
+                return -LINUX_EINVAL;
+        }
+        if (len == 0) {
+                return 0;
+        }
+        if (!vfs_page_cache_disk_inode(ino)) {
+                return -LINUX_EINVAL;
+        }
+
+        old_size = ino->size;
+        new_size = offset + len;
+        if (old_size > new_size) {
+                new_size = old_size;
+        }
+        ent = vfs_pcache_ensure_disk_slot(ino, new_size);
+        if (!ent || !ent->slice) {
+                return -LINUX_ENOMEM;
+        }
+
+        if (offset > old_size) {
+                u64 gap = old_size;
+
+                while (gap < offset) {
+                        u64 pgoff = PAGE_SLICE_BYTE_TO_PGOFF(gap);
+                        u64 in_page = PAGE_SLICE_IN_PAGE_OFF(gap);
+                        u64 chunk = PAGE_SIZE - in_page;
+                        struct page_slice_entry *pe;
+
+                        if (chunk > offset - gap) {
+                                chunk = offset - gap;
+                        }
+                        if (vfs_pcache_ensure_page(ent, pgoff) != REND_SUCCESS) {
+                                return -LINUX_ENOMEM;
+                        }
+                        pe = page_slice_lookup(ent->slice, pgoff);
+                        if (!pe) {
+                                return -LINUX_EIO;
+                        }
+                        memset((void *)(pe->kernel_virtual_address + in_page),
+                               0,
+                               (size_t)chunk);
+                        pe->flags |= VFS_PCACHE_PAGE_DIRTY;
+                        gap += chunk;
+                }
+        }
+
+        while (done < len) {
+                u64 off = offset + done;
+                u64 pgoff = PAGE_SLICE_BYTE_TO_PGOFF(off);
+                u64 in_page = PAGE_SLICE_IN_PAGE_OFF(off);
+                u64 chunk = PAGE_SIZE - in_page;
+                struct page_slice_entry *pe;
+
+                if (chunk > len - done) {
+                        chunk = len - done;
+                }
+                if (vfs_pcache_ensure_page(ent, pgoff) != REND_SUCCESS) {
+                        return done > 0 ? (i64)done : -LINUX_ENOMEM;
+                }
+                pe = page_slice_lookup(ent->slice, pgoff);
+                if (!pe) {
+                        return done > 0 ? (i64)done : -LINUX_EIO;
+                }
+                memcpy((void *)(pe->kernel_virtual_address + in_page),
+                       (const u8 *)buf + done,
+                       (size_t)chunk);
+                pe->flags |= VFS_PCACHE_PAGE_DIRTY;
+                if (pe->flags & VFS_PCACHE_PAGE_WB) {
+                        pe->flags |= VFS_PCACHE_PAGE_REDIRTY;
+                }
+                vfs_pcache_touch_page(ent, pe);
+                done += chunk;
+        }
+
+        if (new_size > ent->size) {
+                ent->size = new_size;
+        }
+        ent->dirty = true;
+        vfs_pcache_touch_file(ent);
+        return (i64)done;
+}
+
+void vfs_page_cache_sync_inode(vfs_inode_t *ino)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+
+        if (!ino || ino->is_dir) {
+                return;
+        }
+        vfs_path_normalize(ino->path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent || !ent->valid) {
+                return;
+        }
+        if (ent->size > ino->size) {
+                ino->size = ent->size;
+        }
+        if (ent->storage) {
+                ino->storage = ent->storage;
+        }
+}
+
+bool vfs_page_cache_file_dirty(const char *path)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+
+        if (!path) {
+                return false;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        return ent && ent->dirty && vfs_pcache_disk_ent(ent);
+}
+
+bool vfs_page_cache_any_dirty_under(const char *mount)
+{
+        char tmp[VFS_PATH_MAX];
+
+        return vfs_page_cache_next_dirty(mount, NULL, tmp, sizeof(tmp));
+}
+
+static void vfs_pcache_recompute_dirty(vfs_pcache_entry_t *ent)
+{
+        u64 pgoff;
+        u64 pages;
+
+        if (!ent || !ent->slice) {
+                if (ent) {
+                        ent->dirty = false;
+                }
+                return;
+        }
+        pages = PAGE_SLICE_SIZE_TO_PAGE_COUNT(ent->size);
+        for (pgoff = 0; pgoff < pages; pgoff++) {
+                struct page_slice_entry *pe =
+                        page_slice_lookup(ent->slice, pgoff);
+
+                if (pe && (pe->flags & VFS_PCACHE_PAGE_DIRTY)) {
+                        ent->dirty = true;
+                        return;
+                }
+        }
+        ent->dirty = false;
+}
+
+i64 vfs_page_cache_take_dirty_page(const char *path, u64 *pgoff_io, void *buf,
+                                   u64 *len_out, u64 *page_off_out)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+        u64 pgoff;
+        u64 pages;
+
+        if (!path || !pgoff_io || !buf || !len_out || !page_off_out) {
+                return -LINUX_EINVAL;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent || !ent->slice || !ent->dirty) {
+                return 0;
+        }
+
+        pages = PAGE_SLICE_SIZE_TO_PAGE_COUNT(ent->size);
+        for (pgoff = *pgoff_io; pgoff < pages; pgoff++) {
+                struct page_slice_entry *pe =
+                        page_slice_lookup(ent->slice, pgoff);
+                u64 page_off;
+                u64 len;
+
+                if (!pe || !(pe->flags & VFS_PCACHE_PAGE_DIRTY)) {
+                        continue;
+                }
+                if (pe->flags & VFS_PCACHE_PAGE_WB) {
+                        continue;
+                }
+                page_off = pgoff * PAGE_SIZE;
+                len = PAGE_SIZE;
+                if (page_off >= ent->size) {
+                        continue;
+                }
+                if (len > ent->size - page_off) {
+                        len = ent->size - page_off;
+                }
+                memcpy(buf, (const void *)pe->kernel_virtual_address,
+                       (size_t)len);
+                pe->flags |= VFS_PCACHE_PAGE_WB;
+                pe->flags &= ~VFS_PCACHE_PAGE_REDIRTY;
+                *pgoff_io = pgoff + 1;
+                *len_out = len;
+                *page_off_out = page_off;
+                return 1;
+        }
+        return 0;
+}
+
+void vfs_page_cache_finish_page_wb(const char *path, u64 page_off, bool ok)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+        struct page_slice_entry *pe;
+        u64 pgoff;
+
+        if (!path) {
+                return;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent || !ent->slice) {
+                return;
+        }
+        pgoff = PAGE_SLICE_BYTE_TO_PGOFF(page_off);
+        pe = page_slice_lookup(ent->slice, pgoff);
+        if (!pe) {
+                return;
+        }
+        pe->flags &= ~VFS_PCACHE_PAGE_WB;
+        if (ok && !(pe->flags & VFS_PCACHE_PAGE_REDIRTY)) {
+                pe->flags &= ~VFS_PCACHE_PAGE_DIRTY;
+        }
+        pe->flags &= ~VFS_PCACHE_PAGE_REDIRTY;
+        vfs_pcache_recompute_dirty(ent);
+}
+
+void vfs_page_cache_note_storage(const char *path, void *storage, u64 size)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+
+        if (!path) {
+                return;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent) {
+                return;
+        }
+        if (storage) {
+                ent->storage = storage;
+        }
+        if (size > ent->size) {
+                ent->size = size;
+        }
+}
+
+bool vfs_page_cache_next_dirty(const char *mount, const char *after, char *out,
+                               u64 out_cap)
+{
+        u32 i;
+        u32 n;
+        bool past = (after == NULL || after[0] == '\0');
+        char after_norm[VFS_PATH_MAX];
+
+        if (!out || out_cap == 0) {
+                return false;
+        }
+        out[0] = '\0';
+        if (after && after[0]) {
+                vfs_path_normalize(after, after_norm, sizeof(after_norm));
+        } else {
+                after_norm[0] = '\0';
+        }
+
+        vfs_pcache_tab_ensure();
+        n = vfs_slice_table_count(&vfs_pcache_tab);
+        for (i = 0; i < n; i++) {
+                vfs_pcache_entry_t *e = vfs_pcache_at(i);
+
+                if (!e || !e->valid || !e->dirty || !vfs_pcache_disk_ent(e)) {
+                        continue;
+                }
+                if (!vfs_pcache_path_under(e->path, mount)) {
+                        continue;
+                }
+                if (!past) {
+                        if (strcmp_s(e->path, after_norm, VFS_PATH_MAX) == 0) {
+                                past = true;
+                        }
+                        continue;
+                }
+                strncpy(out, e->path, (size_t)out_cap - 1u);
+                out[out_cap - 1u] = '\0';
+                return true;
+        }
+        return false;
+}
+
+bool vfs_page_cache_inode_for_wb(const char *path, vfs_inode_t *out)
+{
+        char norm[VFS_PATH_MAX];
+        vfs_pcache_entry_t *ent;
+        const char *port;
+
+        if (!path || !out) {
+                return false;
+        }
+        vfs_path_normalize(path, norm, sizeof(norm));
+        ent = vfs_pcache_find(norm);
+        if (!ent || !ent->valid) {
+                return false;
+        }
+        memset(out, 0, sizeof(*out));
+        strncpy(out->path, ent->path, sizeof(out->path) - 1);
+        out->path[sizeof(out->path) - 1] = '\0';
+        out->storage = ent->storage;
+        out->size = ent->size;
+        out->backend_caps = ent->backend_caps;
+        out->writable = true;
+        port = vfs_mount_backend_port_for_path(ent->path);
+        out->backend_port = port;
+        return port != NULL;
 }

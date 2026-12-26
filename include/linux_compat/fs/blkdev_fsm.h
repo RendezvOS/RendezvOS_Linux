@@ -15,7 +15,8 @@
 #define IPC_FSM_BLK_OPC_BASE (KMSG_OP_SYSTEM_END + 1u)
 
 /* +0..+4 match VFS_BACKEND_IPC_OPC_*; IRQ_DONE is outside that band. */
-#define BLK_MSG_LOOKUP   ((u32)(IPC_FSM_BLK_OPC_BASE + 0u)) /* unused; -ENOSYS */
+#define BLK_MSG_LOOKUP ((u32)(IPC_FSM_BLK_OPC_BASE + 0u)) /* unused; -ENOSYS \
+                                                           */
 #define BLK_MSG_READ     ((u32)(IPC_FSM_BLK_OPC_BASE + 1u))
 #define BLK_MSG_WRITE    ((u32)(IPC_FSM_BLK_OPC_BASE + 2u))
 #define BLK_MSG_TRUNC    ((u32)(IPC_FSM_BLK_OPC_BASE + 3u)) /* unused */
@@ -26,6 +27,9 @@
 error_t vfs_blkdev_ut_inject(u32 opcode, const char *fmt, ...);
 int vfs_blkdev_ut_state(void);
 unsigned vfs_blkdev_ut_irq_dropped(void);
+unsigned vfs_blkdev_ut_peak_inflight(void);
+void vfs_blkdev_ut_reset_peak_inflight(void);
+unsigned vfs_blkdev_ut_interrupts_suppressed(void);
 
 typedef enum blk_fsm_state {
         BLK_ST_IDLE = 0,

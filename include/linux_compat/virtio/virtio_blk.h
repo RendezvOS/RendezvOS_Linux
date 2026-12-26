@@ -6,6 +6,8 @@
 #include <linux_compat/virtio/virtio.h>
 #include <rendezvos/error.h>
 
+struct Thread_Base;
+
 #define VIRTIO_BLK_T_IN  0u
 #define VIRTIO_BLK_T_OUT 1u
 
@@ -13,6 +15,9 @@
 #define VIRTIO_BLK_S_IOERR 1u
 
 #define VIRTIO_BLK_SECTOR_SIZE 512u
+
+/* Runtime FSM depth. Boot/smoke still issues one sync xfer at a time. */
+#define VIRTIO_BLK_DEPTH_MAX 8u
 
 struct virtio_blk_req_hdr {
         u32 type;
@@ -45,9 +50,9 @@ error_t virtio_blk_write_sectors_dev(u32 dev, u64 sector, const void *buf,
 
 /**
  * Async: allocate DMA header + virtqueue_add. Does NOT kick. @p cookie_out is
- * opaque until virtio_blk_finish. Only one in-flight request per device: a
- * second submit before the try_complete that harvests the first returns
- * -E_RENDEZVOS.
+ * opaque until virtio_blk_finish. Up to VIRTIO_BLK_DEPTH_MAX requests may be
+ * in flight; submit fails with -E_RENDEZVOS when the device is full or wedged
+ * after a timed-out sync xfer.
  *
  * Ordering contract (IRQ mode): submit → publish your "waiting for IRQ"
  * state → virtio_blk_kick_dev(). Kicking before the state is published lets
@@ -61,9 +66,27 @@ error_t virtio_blk_submit_dev(u32 dev, u32 type, u64 sector, void *buf,
 /** Notify the device after submit + state publish (see ordering contract). */
 void virtio_blk_kick_dev(u32 dev);
 
-/** Non-blocking harvest. -E_REND_AGAIN if used ring empty. */
+/** Non-blocking harvest. -E_REND_AGAIN if used ring empty or a slot was
+ * skipped. */
 error_t virtio_blk_try_complete(void **cookie_out, u32 *len_out);
 error_t virtio_blk_try_complete_dev(u32 dev, void **cookie_out, u32 *len_out);
+
+/**
+ * True while used->idx != last_used_idx. Drain loops must use this, not
+ * "get_buf returned NULL": a bogus used id also returns NULL after skipping
+ * one slot, and treating that as empty drops the remaining completions.
+ */
+bool virtio_blk_used_pending_dev(u32 dev);
+
+/**
+ * Runtime IRQ suppression. Only the blk data thread may call this: it is
+ * the sole writer of avail->flags after irq completion is armed. ISR never
+ * touches the flag. suppress=true sets NO_INTERRUPT; false clears it.
+ * Both paths virtio_wmb() so the device observes the flag before the next
+ * used-ring publish / interrupt decision.
+ */
+void virtio_blk_set_interrupt_suppress_dev(u32 dev, bool suppress);
+bool virtio_blk_interrupts_suppressed_dev(u32 dev);
 
 /**
  * Check device status byte and free the submit cookie. Returns REND_SUCCESS
@@ -72,12 +95,11 @@ error_t virtio_blk_try_complete_dev(u32 dev, void **cookie_out, u32 *len_out);
 error_t virtio_blk_finish(void *cookie);
 
 /**
- * ISR path: ack device then call @p fn(@p arg). When set, replaces the
- * legacy waiter-port wake. Blkdev posts BLK_MSG_IRQ_DONE from @p fn.
+ * Bind this disk's IRQ notify to @p thr. Core ISR acks the device, then
+ * delivers @p opcode / "q" / 0 to the thread inbox (system proxy).
  */
-void virtio_blk_set_completion_notify(void (*fn)(void *arg), void *arg);
-void virtio_blk_set_completion_notify_dev(u32 dev, void (*fn)(void *arg),
-                                          void *arg);
+error_t virtio_blk_bind_irq_notify_dev(u32 dev, struct Thread_Base *thr,
+                                       u32 module, u32 opcode);
 
 /** Clear NO_INTERRUPT and arm irq_mode after notify is registered. */
 void virtio_blk_enable_irq_completion(void);

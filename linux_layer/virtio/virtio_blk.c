@@ -11,6 +11,7 @@
 #include <rendezvos/smp/percpu.h>
 #include <rendezvos/task/initcall.h>
 #include <rendezvos/task/thread.h>
+#include <rendezvos/trap/irq_notify.h>
 #include <rendezvos/trap/trap.h>
 
 /** DMA request — not on stack (device DMA + compiler). */
@@ -28,14 +29,12 @@ typedef struct virtio_blk_dev {
         u64 capacity;
         bool ready;
         /*
-         * Depth-1 device contract: set by submit, cleared on the
-         * try_complete that harvests the request. A submit while set is a
-         * caller ordering bug (or a wedged device after a timed-out sync
-         * xfer — then we stay latched so no second request races the DMA).
+         * In-flight count: submit increments, the try_complete that harvests
+         * a real cookie decrements. A timed-out sync xfer sets wedged and
+         * leaves the count so no later request races live DMA.
          */
-        bool inflight;
-        void (*comp_notify)(void *arg);
-        void *comp_notify_arg;
+        u32 inflight_n;
+        bool wedged;
 } virtio_blk_dev_t;
 
 static virtio_blk_dev_t g_blk[VIRTIO_BLK_DEV_MAX];
@@ -76,20 +75,22 @@ u64 virtio_blk_capacity_sectors(void)
         return virtio_blk_capacity_sectors_dev(0);
 }
 
-void virtio_blk_set_completion_notify_dev(u32 dev, void (*fn)(void *arg),
-                                          void *arg)
+error_t virtio_blk_bind_irq_notify_dev(u32 dev, struct Thread_Base *thr,
+                                       u32 module, u32 opcode)
 {
         virtio_blk_dev_t *b = virtio_blk_slot(dev);
+        struct irq_notify_bind bind = {0};
 
-        if (!b)
-                return;
-        b->comp_notify = fn;
-        b->comp_notify_arg = arg;
-}
-
-void virtio_blk_set_completion_notify(void (*fn)(void *arg), void *arg)
-{
-        virtio_blk_set_completion_notify_dev(0, fn, arg);
+        if (!b || !b->vdev || !thr)
+                return -E_IN_PARAM;
+        if (!b->vdev->irq_bound)
+                return -E_REND_NOFOUND;
+        bind.dest.thread = thr;
+        bind.module = module;
+        bind.opcode = opcode;
+        bind.token = 0;
+        return irq_notify_global_bind(
+                b->vdev->irq_cpu, b->vdev->irq_local, &bind);
 }
 
 void virtio_blk_enable_irq_completion_dev(u32 dev)
@@ -125,10 +126,14 @@ error_t virtio_blk_submit_dev(u32 dev, u32 type, u64 sector, void *buf,
         /* sector + nsectors can u64-wrap; compare against the remainder. */
         if (sector >= b->capacity || nsectors > b->capacity - sector)
                 return -E_IN_PARAM;
-        if (b->inflight) {
-                pr_error("[virtio-blk] vd%u submit while in flight\n", dev);
+        if (b->wedged || b->inflight_n >= VIRTIO_BLK_DEPTH_MAX) {
+                pr_error("[virtio-blk] vd%u submit while full/wedged n=%u\n",
+                         dev,
+                         b->inflight_n);
                 return -E_RENDEZVOS;
         }
+        if (nsectors > (0xffffffffu / VIRTIO_BLK_SECTOR_SIZE))
+                return -E_IN_PARAM;
 
         alloc = percpu(kallocator);
         if (!alloc || !alloc->m_alloc || !alloc->m_free)
@@ -165,7 +170,7 @@ error_t virtio_blk_submit_dev(u32 dev, u32 type, u64 sector, void *buf,
          * outstanding and gets dropped. Caller orders: submit → publish
          * state → virtio_blk_kick_dev().
          */
-        b->inflight = true;
+        b->inflight_n++;
         *cookie_out = req;
         return REND_SUCCESS;
 }
@@ -182,7 +187,8 @@ void virtio_blk_kick_dev(u32 dev)
 error_t virtio_blk_submit(u32 type, u64 sector, void *buf, u32 nsectors,
                           void **cookie_out)
 {
-        return virtio_blk_submit_dev(0, type, sector, buf, nsectors, cookie_out);
+        return virtio_blk_submit_dev(
+                0, type, sector, buf, nsectors, cookie_out);
 }
 
 error_t virtio_blk_try_complete_dev(u32 dev, void **cookie_out, u32 *len_out)
@@ -196,9 +202,52 @@ error_t virtio_blk_try_complete_dev(u32 dev, void **cookie_out, u32 *len_out)
         cookie = virtqueue_get_buf(b->vq, len_out);
         if (!cookie)
                 return -E_REND_AGAIN;
-        b->inflight = false;
+        if (b->inflight_n)
+                b->inflight_n--;
         *cookie_out = cookie;
         return REND_SUCCESS;
+}
+
+bool virtio_blk_used_pending_dev(u32 dev)
+{
+        virtio_blk_dev_t *b = virtio_blk_slot(dev);
+
+        if (!b || !b->vq || !b->vq->used)
+                return false;
+        /*
+         * Same observation order as virtqueue_get_buf: load used->idx, then
+         * rmb before the caller consumes ring slots. An rmb *before* the idx
+         * load does not pair with the device publish.
+         */
+        if (b->vq->used->idx == b->vq->last_used_idx)
+                return false;
+        virtio_rmb();
+        return true;
+}
+
+void virtio_blk_set_interrupt_suppress_dev(u32 dev, bool suppress)
+{
+        virtio_blk_dev_t *b = virtio_blk_slot(dev);
+        u16 flags;
+
+        if (!b || !b->vq || !b->vq->avail)
+                return;
+        flags = b->vq->avail->flags;
+        if (suppress)
+                flags |= VIRTQ_AVAIL_F_NO_INTERRUPT;
+        else
+                flags &= (u16)~VIRTQ_AVAIL_F_NO_INTERRUPT;
+        b->vq->avail->flags = flags;
+        virtio_wmb();
+}
+
+bool virtio_blk_interrupts_suppressed_dev(u32 dev)
+{
+        virtio_blk_dev_t *b = virtio_blk_slot(dev);
+
+        if (!b || !b->vq || !b->vq->avail)
+                return false;
+        return (b->vq->avail->flags & VIRTQ_AVAIL_F_NO_INTERRUPT) != 0;
 }
 
 error_t virtio_blk_try_complete(void **cookie_out, u32 *len_out)
@@ -259,6 +308,12 @@ static error_t virtio_blk_xfer_dev(u32 dev, u32 type, u64 sector, void *buf,
                          * keep failing; caller surfaces the I/O error.
                          */
                         pr_error("[virtio-blk] sync xfer poll timeout\n");
+                        {
+                                virtio_blk_dev_t *slot = virtio_blk_slot(dev);
+
+                                if (slot)
+                                        slot->wedged = true;
+                        }
                         return -E_RENDEZVOS;
                 }
                 if ((spins & 0xffu) == 0u)
@@ -291,40 +346,11 @@ error_t virtio_blk_write_sectors(u64 sector, const void *buf, u32 nsectors)
         return virtio_blk_write_sectors_dev(0, sector, buf, nsectors);
 }
 
-static void virtio_blk_isr_dev(u32 dev)
-{
-        virtio_blk_dev_t *b;
-
-        if (dev >= VIRTIO_BLK_DEV_MAX)
-                return;
-        b = &g_blk[dev];
-        if (b->comp_notify) {
-                if (b->vdev && b->vdev->ops && b->vdev->ops->ack_irq)
-                        b->vdev->ops->ack_irq(b->vdev);
-                b->comp_notify(b->comp_notify_arg);
-                return;
-        }
-        virtio_vq_isr_ack_wake(b->vdev, &b->waiter);
-}
-
-static void virtio_blk_isr0(struct trap_frame *tf)
-{
-        (void)tf;
-        virtio_blk_isr_dev(0);
-}
-
-static void virtio_blk_isr1(struct trap_frame *tf)
-{
-        (void)tf;
-        virtio_blk_isr_dev(1);
-}
-
 static error_t virtio_blk_bind(u32 dev, struct virtio_device *vdev)
 {
         virtio_blk_dev_t *b = &g_blk[dev];
         u64 want;
         error_t err;
-        void (*isr)(struct trap_frame *tf);
 
         virtio_device_reset(vdev);
         if (virtio_add_status(vdev, VIRTIO_STATUS_ACKNOWLEDGE) != REND_SUCCESS)
@@ -359,35 +385,38 @@ static error_t virtio_blk_bind(u32 dev, struct virtio_device *vdev)
                                     VIRTIO_BLK_WAIT_SERVICE_ID + dev);
 
         /*
-         * Bind IRQ early; leave NO_INTERRUPT until blkdev registers notify
-         * and calls virtio_blk_enable_irq_completion(). Smoke uses poll.
+         * Claim IRQ early with the core notify ISR; leave unbound until
+         * blkdev binds the data thread and calls
+         * virtio_blk_enable_irq_completion(). Smoke uses poll.
          */
-        isr = (dev == 0) ? virtio_blk_isr0 : virtio_blk_isr1;
-        (void)virtio_request_irq(vdev, isr);
+        err = virtio_request_irq_notify(vdev);
+        if (err != REND_SUCCESS) {
+                pr_error("[virtio-blk] irq notify request failed (%d)\n",
+                         (int)err);
+                goto fail_ready;
+        }
 
         b->ready = true;
         if (dev >= g_blk_count)
                 g_blk_count = dev + 1;
-        {
-                struct allocator *alloc = percpu(kallocator);
-                u8 *buf;
+        struct allocator *alloc = percpu(kallocator);
+        u8 *buf;
 
-                if (!alloc || !alloc->m_alloc || !alloc->m_free) {
-                        err = -E_REND_NO_MEM;
-                        goto fail_ready;
-                }
-                buf = alloc->m_alloc(alloc, VIRTIO_BLK_SECTOR_SIZE);
-                if (!buf) {
-                        err = -E_REND_NO_MEM;
-                        goto fail_ready;
-                }
-                err = virtio_blk_read_sectors_dev(dev, 0, buf, 1);
-                alloc->m_free(alloc, buf);
-                if (err != REND_SUCCESS) {
-                        pr_error("[virtio-blk] bind smoke read failed (%d)\n",
-                                 (int)err);
-                        goto fail_ready;
-                }
+        if (!alloc || !alloc->m_alloc || !alloc->m_free) {
+                err = -E_REND_NO_MEM;
+                goto fail_ready;
+        }
+        buf = alloc->m_alloc(alloc, VIRTIO_BLK_SECTOR_SIZE);
+        if (!buf) {
+                err = -E_REND_NO_MEM;
+                goto fail_ready;
+        }
+        err = virtio_blk_read_sectors_dev(dev, 0, buf, 1);
+        alloc->m_free(alloc, buf);
+        if (err != REND_SUCCESS) {
+                pr_error("[virtio-blk] bind smoke read failed (%d)\n",
+                         (int)err);
+                goto fail_ready;
         }
         pr_info("[virtio-blk] vd%u ready sectors=%llu\n",
                 dev,
@@ -399,6 +428,7 @@ fail_ready:
         b->vdev = NULL;
         if (g_blk_count == dev + 1)
                 g_blk_count = dev;
+        (void)virtio_release_irq(vdev);
 fail_vq:
         if (b->vq) {
                 vdev->ops->del_vq(vdev, b->vq);

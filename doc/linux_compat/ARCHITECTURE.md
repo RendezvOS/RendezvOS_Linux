@@ -66,7 +66,7 @@ blkdev 数据线程       同样只吃 inbox；填 virtqueue、kick，然后返�
    ↓
 （关键：此刻链上没有任何人站在原地等）
    …
-设备完成 → IRQ → ISR ack → deliver_to(那条 blkdev 数据线程, IRQ_DONE 消息)
+设备完成 → IRQ → core notify ISR ack → deliver_to(那条 blkdev 数据线程, IRQ_DONE 消息)；若本 CPU 正处在 MM 路径则先记 pending，最外层 leave 再发
    │
    ↓  blkdev 状态机续跑 → 回复 fat32 → fat32 续跑 → 回复 vfs → vfs 续跑 → 用户线程返回
 ```
