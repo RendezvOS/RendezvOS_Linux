@@ -10,7 +10,7 @@
 
 ## 1. 八族谱表
 
-右列是该族的**用法真源目录**（46 篇主题文件之一）。
+右列是该族的**用法真源目录**（47 篇主题文件之一）。
 
 | 原语族 | 里面有什么 | 主题目录 |
 |--------|-----------|---------|
@@ -18,7 +18,7 @@
 | 内存 | buddy PMM、region 分配、kmalloc、`page_slice`、radix 页表、`map_handler`、`clone_vspace`（COW_PREP）、TLB、ASID | [`02-内存管理/`](../../core/docs/v0.1/full/02-内存管理/) |
 | IPC | port / 消息 / 收发 / 具名 port / kmsg / RPC 序列化 | [`04-IPC/`](../../core/docs/v0.1/full/04-IPC/) |
 | 陷阱与中断 | trap 分发、syscall 回调注册、IRQ 向量空间分配、APIC/PIC、GIC | [`05-陷阱与中断/`](../../core/docs/v0.1/full/05-陷阱与中断/) |
-| 设备框架 | 固件树（ACPI/MADT、DTB、PCI）汇成设备树；`device_prepare` 映 MMIO + `dev_res`（带失败回滚）、`device_get_mmio`、`device_request_irq`（认领 + 挂 ISR + unmask） | [`09-平台模块/`](../../core/docs/v0.1/full/09-平台模块/) |
+| 设备框架 | 固件树（ACPI/MADT、DTB、PCI）汇成设备树；`device_prepare` 映 MMIO + `dev_res`（带失败回滚）、`device_get_mmio`、`device_request_irq`（认领 + 装 ack + unmask；投递走 `irq_notify_isr`） | [`09-平台模块/`](../../core/docs/v0.1/full/09-平台模块/) |
 | SMP 与同步 | per-CPU、IPI、CPU 拓扑、MCS 锁 / `cas_lock` / barrier、TLB shootdown | [`06-SMP与同步/`](../../core/docs/v0.1/full/06-SMP与同步/) |
 | 时间与定时器 | tick、`rendezvos_timer_event`（到期**把消息投给一个 port 或一条线程的 inbox**） | [`07-时间与定时器/`](../../core/docs/v0.1/full/07-时间与定时器/) |
 | 基础设施 | 错误码与 panic、名称索引注册表、公共基础库、日志与控制台 | [`10-基础设施/`](../../core/docs/v0.1/full/10-基础设施/) · [`08-日志与控制台/`](../../core/docs/v0.1/full/08-日志与控制台/) |
@@ -82,6 +82,6 @@
 
 ## 6. 真源与引用规则
 
-- **"怎么用 core" 的唯一真源**：[`core/docs/v0.1/full/`](../../core/docs/v0.1/full/)（46 篇，目录 `00-总览` … `11-测试`）+ `core/include/` 拿准确签名。本页只是**目录 + 坑位提示**，签名与语义一律回 core docs / 头文件。
+- **"怎么用 core" 的唯一真源**：[`core/docs/v0.1/full/`](../../core/docs/v0.1/full/)（47 篇，目录 `00-总览` … `11-测试`）+ `core/include/` 拿准确签名。本页只是**目录 + 坑位提示**，签名与语义一律回 core docs / 头文件。
 - ⚠️ `core/docs/v0.1/compat/` 是**计划中还没写**的手册——目录在、内容没有，**不得作为来源引用**。
 - 发现未文档化的 core helper → 提案给对应 `v0.1/full/` 主题文件，**不要**在本仓复制一份，也不要改 `core/`（须走提案、由维护者提交）。

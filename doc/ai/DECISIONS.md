@@ -5,6 +5,38 @@ Format: Context / Decision / Consequences.
 
 ---
 
+## 2026-12-28 | Log MCS saves local IRQs on both pr_* and log_put_locked
+
+- Context: SMP `pr_*` and `log_put_locked` took the per-CPU log MCS with IRQs enabled. A same-CPU ISR that logged while that node was held would reenter the MCS waiter. `sys_write` uses `log_put_locked`.
+- Decision: Save local IRQs before the lock and restore after unlock, on both the `pr_*` macros and `log_put_locked`. Leave `print` / `printk` unlocked for early boot.
+- Consequences: ISR logging no longer reenters the holder’s MCS node. The console critical section runs with this CPU’s IRQs off. Early `print` can still interleave.
+
+## 2026-12-27 | Deferred retry and reentry clamp stay as known limitations
+
+- Context: Failed deferred send retries only on the next outermost leave, and `irq_reentry_leave` silently clamps a non-positive count. Earlier proposals added a sooner retry and a clamp log.
+- Decision: Keep both current behaviors. Record them as accepted known limitations.
+- Consequences: A deferred line can stay silent until this CPU next leaves a gated section. A mismatched enter/leave still has no diagnostic.
+
+## 2026-12-27 | Remote bind copies result before releasing busy
+
+- Context: Remote dest bind copied the TLB `busy / request_gen / done_gen` doorbell, then waited with `done_gen != expect_gen` and read `result` after the IPI handler released `busy`.
+- Decision: Wait with `done_gen < expect_gen`. The handler writes `result` then `done_gen` and leaves `busy` set. The waiter copies `result` and then releases `busy`. Gen counters stay `u64`; wrap is accepted because bind is rare.
+- Consequences: A second remote binder cannot overwrite `result` or skip the first waiter’s generation. Same-core bind is unchanged.
+
+## 2026-12-27 | irq_global_free unclaims occupancy only
+
+- Context: `irq_global_free` had been clearing `ack` and dropping `notify.dest`. That made `disable → free → alloc → enable` a driver reload, not a CPU migrate.
+- Decision: Free only unclaims. `ack` and `notify` stay until unload unbinds dest and clears ack with `irq_global_ack_set`. `device_release_irq` does that unload sequence. Same-driver migrate keeps both.
+- Consequences: A raw free that leaves dest bound leaks the dest ref and leaves the previous ack for the next claimant. GIC extra claims stay unbound with ack unset.
+
+## 2026-12-27 | System-send pre-stage busy is `E_REND_IPC_BUSY`
+
+- Context: Pre-stage no-sender / slot-busy was split out as `E_REND_BUSY`. Callers used `ipc_system_send_msg_kept`.
+- Decision: Rename the code to `E_REND_IPC_BUSY`. Delete the helper; callers test `IN_PARAM` / `RC_UNEQUAL` / `IPC_BUSY` directly.
+- Consequences: Ownership is still readable from the error code. Post-stage `AGAIN` still means core already released the message.
+
+---
+
 ## 2026-12-26 | Soft-IPI handshake payload is a msg; consumer id starts invalid
 
 - Context: Bind named its per-CPU handshake slot `irq_notify_bind_ipi`, while x86 TLB already used `smp_tlb_flush_msg`. TLB left `smp_tlb_ipi_id` uninitialized and gated register/send on `smp_tlb_ipi_ready`, because BSS `0` is a legal first IPI id.

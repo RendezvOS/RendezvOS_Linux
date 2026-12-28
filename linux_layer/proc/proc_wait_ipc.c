@@ -148,6 +148,9 @@ static bool linux_proc_wait_post_interrupt(Message_Port_t *port)
                 return false;
 
         err = ipc_system_try_deliver(port, msg, false);
+        if (err == -E_IN_PARAM || err == -E_REND_RC_UNEQUAL
+            || err == -E_REND_IPC_BUSY)
+                ref_put(&msg->ms_queue_node.refcount, free_message_ref);
         return err == REND_SUCCESS;
 }
 
@@ -240,7 +243,10 @@ linux_proc_try_result_t linux_proc_try_post_exit_notify(pid_t parent_pid,
 
         if (err == REND_SUCCESS || err == -E_REND_PORT_CLOSED)
                 return LINUX_PROC_TRY_DELIVERED;
-        if (err == -E_REND_AGAIN)
+        if (err == -E_IN_PARAM || err == -E_REND_RC_UNEQUAL
+            || err == -E_REND_IPC_BUSY)
+                ref_put(&msg->ms_queue_node.refcount, free_message_ref);
+        if (err == -E_REND_AGAIN || err == -E_REND_IPC_BUSY)
                 return LINUX_PROC_TRY_AGAIN;
         return LINUX_PROC_TRY_FAIL;
 }

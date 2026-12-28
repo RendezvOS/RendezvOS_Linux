@@ -163,7 +163,7 @@ void ipc_fsm_control_forward_loop(const char *listen_name,
                         e = ipc_rpc_deliver_owned(srv->data_thr, msg, false);
                         if (e == REND_SUCCESS)
                                 break;
-                        if (e == -E_REND_AGAIN) {
+                        if (e == -E_REND_IPC_BUSY) {
                                 /*
                                  * Honor stop even mid-forward: a wedged data
                                  * thread must not pin the control thread here

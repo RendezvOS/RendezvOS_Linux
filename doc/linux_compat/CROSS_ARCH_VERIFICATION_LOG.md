@@ -3,7 +3,92 @@
 > **Purpose**: Record **paired** x86_64 / aarch64 runs after proc/signal/wait milestones.
 > Harness PASS alone is insufficient — compare **stdout structure** and kernel-side noise.
 
-**Last updated**: 2026-12-26（restore system deliver pre-stage/post-stage ownership · **x86_64 + aarch64** 双门）
+**Last updated**: 2026-12-28（log MCS IRQ save · **x86_64 + aarch64** `run_all` + `SERVER_UT`）
+
+---
+
+## 2026-12-28 — log MCS saves local IRQs
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `pr_*` and `log_put_locked` save local IRQs before the log MCS and restore after unlock. `sys_write` uses `log_put_locked`. `print` / `printk` stay unlocked. Default `SERVER_UT=0` x86_64 config and user payload restored.
+
+---
+
+## 2026-12-27 — remote bind handshake and portable sys_ctrl.h
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: remote `irq_notify_global_bind` waits with `done_gen < expect_gen`; the waiter copies `result` then releases `busy`. Common `.c` files include `rendezvos/sys_ctrl.h`. Default `SERVER_UT=0` x86_64 config and user payload restored.
+
+---
+
+## 2026-12-27 — irq_global_free keeps ack/notify; system-send busy is IPC_BUSY
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_global_free` only unclaims occupancy. Unload unbinds dest and clears ack before free. Pre-stage system-send busy is `-E_REND_IPC_BUSY`. Default `SERVER_UT=0` x86_64 config and user payload restored.
+
+---
+
+## 2026-12-27 — ipc_system send splits pre-stage BUSY from AGAIN
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | **`pass=118 fail=0 skip=0`** | **`pass=118 fail=0 skip=0`** |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `ipc_system_*` 在 stage 前的无 sender / 槽忙改为 `-E_REND_BUSY`；`-E_REND_AGAIN` 只表示 stage 之后、消息已由 core 放掉。`port.c` 与各投递调用方按 `ipc_system_send_msg_kept` 决定 put。默认 `SERVER_UT=0` x86_64 配置与 user payload 已恢复。
+
+---
+
+## 2026-12-27 — irq_global_free dest snapshot then put
+
+### Global metrics
+
+| Metric | x86_64 | aarch64 |
+|--------|--------|---------|
+| Busybox `run_all` | **`pass=54 fail=0`** | **`pass=54 fail=0`** |
+| `SERVER_UT=1` | 本批未跑 | 本批未跑 |
+| CMDLINE | `sh /disk/tests/run_all.sh` | 同左 |
+| Disks | `vd0` `disk.img` 262144 sectors；`vd1` `disk2.img` 32768 sectors | 同左 |
+| SMP | 4 | 4 |
+| Shutdown | clean `KERNEL: System halted.` | 同左 |
+
+**core**: `irq_global_free` 改为快照 `notify.dest`、清零 `notify`、restore IRQ 后再 `ipc_dest_put`。配套只改了明确错误的文档。`SERVER_UT` 未跑。默认 `SERVER_UT=0` x86_64 配置与 user payload 已恢复。
 
 ---
 

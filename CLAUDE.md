@@ -89,7 +89,7 @@
 
 三条会咬人的（规避方式都在明细文档 §2）：**定时器只会投消息、不会叫醒任何人** → 超时只能投进你正在等的那个 port；**`device_request_irq` 的 affinity 就是当前 CPU，且 ISR 里没有可用的当前线程** → "在 ISR 里等"不成立；**没有 Linux 设备模型**（无 probe / softirq / workqueue / sysfs）→ 多方共用一个设备只能收拢成 server。默认 `SMP=4`、`MEM_SIZE=256M`；Task_Manager、调度队列、kmem 路由都是 per-CPU。
 
-**指针**：八族各含什么 / 细粒度锁清单 / 扩展点 / evolution 已具备项 → [`MODEL_CORE_PRIMITIVES.md`](doc/linux_compat/MODEL_CORE_PRIMITIVES.md)（**别凭旧笔记假设缺失**）。**core 用法的唯一真源** = [`core/docs/v0.1/full/`](core/docs/v0.1/full/)（46 篇）+ `core/include/` 的准确签名。⚠️ `core/docs/v0.1/compat/` 是**计划中还没写**的目录——目录在、内容没有，**不得作为来源引用**。
+**指针**：八族各含什么 / 细粒度锁清单 / 扩展点 / evolution 已具备项 → [`MODEL_CORE_PRIMITIVES.md`](doc/linux_compat/MODEL_CORE_PRIMITIVES.md)（**别凭旧笔记假设缺失**）。**core 用法的唯一真源** = [`core/docs/v0.1/full/`](core/docs/v0.1/full/)（47 篇）+ `core/include/` 的准确签名。⚠️ `core/docs/v0.1/compat/` 是**计划中还没写**的目录——目录在、内容没有，**不得作为来源引用**。
 
 ### 2.2 `linux_layer` 是什么，不是什么
 

@@ -74,6 +74,7 @@ Named_Message_Port_t* ipc_rpc_port_lookup_or_create(const char* port_name);
  * Extra ref covers core deliver_to post-stage drop. SUCCESS consumes the
  * caller's ref. Failure leaves the caller holding the original ref.
  * Receiver-exit AGAIN is mapped to -E_RENDEZVOS (not retryable).
+ * Slot busy / no sender returns -E_REND_IPC_BUSY; the caller still owns @msg.
  */
 error_t ipc_rpc_deliver_owned(Thread_Base* receiver, Message_t* msg,
                               bool use_system_proxy);

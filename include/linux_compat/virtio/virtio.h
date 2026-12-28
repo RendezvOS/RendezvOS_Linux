@@ -62,7 +62,7 @@ struct virtio_device {
 
 /**
  * Per-device completion waiter (timer model): thread @c recv_msg, ISR only
- * acks + @c ipc_system_try_deliver. Shared by blk today; reusable by net/…
+ * acks; notify is @c irq_notify_isr / @c irq_notify_global_bind. Shared by blk today; reusable by net/…
  */
 struct virtio_vq_waiter {
         Message_Port_t port;

@@ -7,7 +7,7 @@ This folder stores persistent AI collaboration artifacts for the whole repositor
 ## Files
 
 - **Repository documentation map:** [`../README.md`](../README.md).
-- **How to use core (canonical, not in this folder):** [`core/docs/v0.1/full/README.md`](../../core/docs/v0.1/full/README.md) — index of the 46 topic files (dirs `00-总览` … `11-测试`), plus `core/include/` headers for exact signatures. **`core/docs/USING_CORE.md` and `core/docs/GUIDE.md` no longer exist** (pre-v0.1 layout; content moved into `v0.1/full/`). Note `core/docs/v0.1/compat/` is a *planned* handbook — nothing there yet, don't cite it as a source.
+- **How to use core (canonical, not in this folder):** [`core/docs/v0.1/full/README.md`](../../core/docs/v0.1/full/README.md) — index of the 47 topic files (dirs `00-总览` … `11-测试`), plus `core/include/` headers for exact signatures. **`core/docs/USING_CORE.md` and `core/docs/GUIDE.md` no longer exist** (pre-v0.1 layout; content moved into `v0.1/full/`). Note `core/docs/v0.1/compat/` is a *planned* handbook — nothing there yet, don't cite it as a source.
 - Before `linux_layer/` / `servers/`: read the matching `v0.1/full/` topic file(s); record gaps here or in `doc/linux_compat/`, not duplicate core usage docs upstream.
 - **Archived docs:** [`archive/README.md`](archive/README.md) — snapshots; their internal relative links are **not maintained** (many broke when docs were moved/renamed). Only fix links in live docs.
 - `AI_CHECKLIST.md`: mandatory review checklist for AI-assisted changes.
@@ -18,6 +18,7 @@ This folder stores persistent AI collaboration artifacts for the whole repositor
 - `DECISIONS.md`: short architecture/design decision log (ADR-lite).
 - **`IPC_MESSAGE.md`: kmsg/TLV envelope + ⚠️ §Message ownership — the truth source for message ref relay** (who owns a `Message_t` at each transition, which ref-release function matches which object type, `thread_lookup_port` returning an owning ref, nest-token reply routing). Read it before touching any send/recv site; `CLAUDE.md` §2.8/§3.6 are only its derived summary.
 - **`IRQ_NOTIFY_REENTRY.md`: device IRQ as a core notify source + per-CPU IRQ reentry gate** (defer IRQ alloc/send while this CPU is inside a gated section; deferred deliver on outermost leave).
+- **`IPC_SYSTEM_SEND_OWNERSHIP.md`**: implemented — `ipc_system_*` returns `-E_REND_IPC_BUSY` before staging; `-E_REND_AGAIN` means core already released the message.
 - **Port naming (compat):** [`../linux_compat/protocols/PORT_NAMING.md`](../linux_compat/protocols/PORT_NAMING.md).
 - `TEST_MATRIX.md`: minimum tests by change type.
 - **Linux compat verification log**: [`../linux_compat/CROSS_ARCH_VERIFICATION_LOG.md`](../linux_compat/CROSS_ARCH_VERIFICATION_LOG.md) (paired x86_64/aarch64 runs).

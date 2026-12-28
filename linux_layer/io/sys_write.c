@@ -8,7 +8,8 @@
 
 /*
  * Stdout/stderr bytes use `log_put_locked()` — same UART path as `printk`
- * / `log.c`, with SMP serialization compatible with `pr_*`.
+ * / `log.c`. That function saves local IRQs and, under SMP, holds the
+ * same log MCS as `pr_*`.
  *
  * Later: dispatch on a per-task fd table to VFS-backed `file` objects; fd 1/2
  * stay wired to this backend.

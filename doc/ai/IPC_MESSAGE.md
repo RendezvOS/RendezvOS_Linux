@@ -95,7 +95,7 @@ by adding a `ref_put` at a site you cannot prove is the owner.
 | `named_port_send_msg(port)` **succeeds** | **not yours any more** | the msg travelled via the thread send slot; `port` was the only argument (`:435`, `:655`). Never put after a successful send |
 | `dequeue_recv_msg()` returns non-NULL | yours | **every** branch out of that loop must put it — interrupt / port-closed / stale-opcode / decode-fail / success (`:469`, `:475`, `:484`, `:494`, `:500`) |
 | anything left in the recv queue when you give up | yours | drain it: `ipc_rpc_drain_recv_queue()` (`:172`) |
-| `ipc_system_send` / `try_deliver` / `deliver_to` | **pre-stage failure leaves `@p msg` with the caller**; **after a successful stage, SUCCESS consumes it and post-stage failure cleans the slot and releases it** | do not put after the call unless the failure is known pre-stage. `AGAIN` is ambiguous on `try_deliver` (slot busy vs no waiter) |
+| `ipc_system_send` / `try_deliver` / `deliver_to` | **pre-stage failure leaves `@p msg` with the caller**; **after a successful stage, SUCCESS consumes it and post-stage failure cleans the slot and releases it** | pre-stage codes are `IN_PARAM` / `RC_UNEQUAL` / `IPC_BUSY`. `AGAIN` is post-stage: core already released the message |
 | `ipc_rpc_deliver_owned(receiver, msg, …)` | takes a spare ref across `deliver_to`; SUCCESS drops the caller's original ref; failure leaves the caller holding that original ref | contract in [`include/linux_compat/ipc/rpc.h`](../../include/linux_compat/ipc/rpc.h) §`ipc_rpc_deliver_owned` |
 
 **Pick the ref-release function by object type, not by which one you remember:**

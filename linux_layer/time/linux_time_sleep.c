@@ -152,6 +152,9 @@ static bool linux_time_sleep_post_cancel(Message_Port_t *port, u64 token)
         }
 
         err = ipc_system_try_deliver(port, msg, false);
+        if (err == -E_IN_PARAM || err == -E_REND_RC_UNEQUAL
+            || err == -E_REND_IPC_BUSY)
+                ref_put(&msg->ms_queue_node.refcount, free_message_ref);
         return err == REND_SUCCESS;
 }
 

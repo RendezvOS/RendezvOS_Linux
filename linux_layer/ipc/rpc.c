@@ -47,19 +47,14 @@ error_t ipc_rpc_deliver_owned(Thread_Base* receiver, Message_t* msg,
                 return REND_SUCCESS;
         }
 
-        /*
-         * Pre-stage: IN_PARAM / RC_UNEQUAL, or AGAIN while the receiver is
-         * still live (slot busy / no sender persona). Post-stage transfer
-         * failure already dropped the extra ref.
-         */
+        /* Pre-stage left the extra ref with us; post-stage already dropped it. */
         pre_stage = (e == -E_IN_PARAM || e == -E_REND_RC_UNEQUAL
-                     || (e == -E_REND_AGAIN
-                         && thread_get_status(receiver) != thread_status_exit));
+                     || e == -E_REND_IPC_BUSY);
         if (pre_stage)
                 ref_put(&msg->ms_queue_node.refcount, free_message_ref);
 
-        if (e == -E_REND_AGAIN
-            && thread_get_status(receiver) == thread_status_exit)
+        /* deliver_to AGAIN is post-stage: receiver exiting, not retryable. */
+        if (e == -E_REND_AGAIN)
                 return -E_RENDEZVOS;
         return e;
 }
@@ -1220,7 +1215,8 @@ static error_t ipc_rpc_nest_tx_deliver_pending(ipc_rpc_nest_tx_t* tx)
                 tx->queued = false;
                 return REND_SUCCESS;
         }
-        if (e == -E_REND_AGAIN)
+        /* Slot busy is retryable; FSM park paths still key off AGAIN. */
+        if (e == -E_REND_IPC_BUSY)
                 return -E_REND_AGAIN;
         ref_put(&tx->pending_msg->ms_queue_node.refcount, free_message_ref);
         tx->pending_msg = NULL;
@@ -1282,8 +1278,8 @@ error_t ipc_rpc_nest_tx_retry_send(ipc_rpc_nest_tx_t* tx)
                 tx->queued = false;
                 return REND_SUCCESS;
         }
-        if (e == -E_REND_AGAIN)
-                return -E_REND_AGAIN;
+        if (e == -E_REND_AGAIN || e == -E_REND_IPC_BUSY)
+                return e;
         ipc_rpc_nest_tx_clear(tx);
         return e;
 }
@@ -1355,8 +1351,8 @@ static error_t ipc_rpc_nest_tx_finish_send(ipc_rpc_nest_tx_t* tx)
                 tx->queued = false;
                 return REND_SUCCESS;
         }
-        if (e == -E_REND_AGAIN)
-                return -E_REND_AGAIN;
+        if (e == -E_REND_AGAIN || e == -E_REND_IPC_BUSY)
+                return e;
         ipc_rpc_nest_tx_clear(tx);
         return e;
 }
