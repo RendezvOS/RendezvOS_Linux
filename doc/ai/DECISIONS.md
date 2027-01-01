@@ -5,6 +5,12 @@ Format: Context / Decision / Consequences.
 
 ---
 
+## 2027-01-01 | Sync traps inherit the interrupted frame's IRQ state; schedule self-guards (core v0.1.3)
+
+- Context: page-fault paths in the compat layer will need to run IPC (which calls `schedule`) inside a sync trap. With IRQs off at trap entry, that IPC could not schedule; the old contract "no `schedule` inside interrupt handlers" blocked it, and `schedule()` itself ran with whatever IRQ state the interrupted context had.
+- Decision (maintainer commit `cd74be9`, promoted to tag `v0.1.3`): arch trap tables gain `inherit_irq_state` (`struct arch_trap_desc`, `arch_trap_inherit_irq`); `trap_handler` re-enables the frame's IRQ state for those rows (NMI / `#DF` / `#MC` / vectors >= 32 stay off) and restores before EOI. `schedule()` saves IRQs on entry and restores on every exit. aarch64 trap_info switches to `union irq_source` + `aarch64_ec_map`; the old bit-packing macros are deleted (no compat references).
+- Consequences: sync handlers may block/schedule when their row inherits and the frame had IRQs on; the IRQ-reentry gate still governs device IRQ delivery. The deleted "no schedule in ISR" comment in `task_manager.c` is gone — the gate section of `INVARIANTS.md` is the remaining authority. Dual-arch paired verification done by maintainer before the tag.
+
 ## 2026-12-28 | Log MCS saves local IRQs on both pr_* and log_put_locked
 
 - Context: SMP `pr_*` and `log_put_locked` took the per-CPU log MCS with IRQs enabled. A same-CPU ISR that logged while that node was held would reenter the MCS waiter. `sys_write` uses `log_put_locked`.

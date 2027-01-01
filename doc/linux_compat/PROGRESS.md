@@ -46,7 +46,7 @@ doc/ai/DECISIONS.md      非显然设计选择（ADR-lite）
 
 **里程碑（GOALS）**：[`GOALS_AND_CORE_CONTRACT.md`](GOALS_AND_CORE_CONTRACT.md) **M2** 已达成；**M3** 进行中（futex 可用；pthread/动态链接仍远）。
 
-**core 钉扎**: 父仓 HEAD gitlink 为 tag **`v0.1.2`**（`e4dbda9`）。机制以 `core/docs/v0.1/full/` 为准；远期项见 `core/docs/v0.1/evolution/TODO.md`（**改 core 须提案**）。v0.1.0 起已有 **E13 FPU/向量上下文**、**E14 `rand64`**——勿再按旧笔记假设「无 FPU / 无随机」。
+**core 钉扎**: 父仓 HEAD gitlink 为 tag **`v0.1.3`**（`cd74be9`）。机制以 `core/docs/v0.1/full/` 为准；远期项见 `core/docs/v0.1/evolution/TODO.md`（**改 core 须提案**）。v0.1.0 起已有 **E13 FPU/向量上下文**、**E14 `rand64`**——勿再按旧笔记假设「无 FPU / 无随机」。
 
 **Gate**
 
@@ -156,7 +156,7 @@ busybox 已用路径齐。lookup 只走 mount 表；`source` 选实例；按设�
 - [ ] 非显然改动 → `doc/ai/DECISIONS.md`
 - [ ] 合并后 → `doc/ai/ASSIST_HISTORY.md`
 - [ ] 本文 §2–§3、**§8** 与 [`NEXT_PLAN.md`](NEXT_PLAN.md)
-- [ ] `core/` gitlink 与维护者选定的 tag 一致（工作区现为 `v0.1.2`）；勿把上层 CMDLINE 策略写进 core
+- [ ] `core/` gitlink 与维护者选定的 tag 一致（工作区现为 `v0.1.3`）；勿把上层 CMDLINE 策略写进 core
 
 ---
 
@@ -164,7 +164,7 @@ busybox 已用路径齐。lookup 只走 mount 表；`source` 选实例；按设�
 
 | 主题 | 要点 |
 |------|------|
-| **core** | HEAD gitlink **`v0.1.2`**（`e4dbda9`） |
+| **core** | HEAD gitlink **`v0.1.3`**（`cd74be9`） |
 | **盘/FAT** | **D0–D3 ✅** + blk/fat/vfs `ipc_fsm_*` + **FAT 步进 FSM** + **FAT 可写**；方案已归档 `archive/DISK_FAT32_PLAN.md`；测例在 `disk.img`→`/disk/tests` |
 | **mount** | M0–M3 落地：mount 表路由、source、按设备 blk/FAT、umount 停无引用 FAT、双盘 |
 | **I/O 性能** | S2 / S2b / S1a / S1b / S3 / S1c ✅。方案 [`IO_PERF_PLAN.md`](IO_PERF_PLAN.md)；S4 swap 冻结 |

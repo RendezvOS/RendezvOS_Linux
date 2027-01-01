@@ -3,7 +3,20 @@
 > **Purpose**: Record **paired** x86_64 / aarch64 runs after proc/signal/wait milestones.
 > Harness PASS alone is insufficient — compare **stdout structure** and kernel-side noise.
 
-**Last updated**: 2026-12-28（log MCS IRQ save · **x86_64 + aarch64** `run_all` + `SERVER_UT`）
+**Last updated**: 2027-01-01（core `v0.1.3` 正式版配对验证 · **x86_64 + aarch64** `run_all` + `SERVER_UT`）
+
+---
+
+## 2027-01-01 — core v0.1.3 正式版（sync-trap IRQ 继承 + schedule 中断自保）
+
+维护者在 `cd74be9`（`v0.1.3-rc` 之后唯一增量）上完成双架构配对验证，据此把 core tag 从 `v0.1.3-rc` 升为 **`v0.1.3`**（`cd74be9`）。维护者确认双架构配对通过；本次未保留逐条 stdout 明细，故不附数字。
+
+**core 变更（`cd74be9`）**：
+- 同步 trap 新增 `inherit_irq_state`（`struct arch_trap_desc` + `arch_trap_inherit_irq`）：`trap_handler` 入口按被中断帧的开关位重新开中断，NMI / `#DF` / `#MC` 及向量 ≥32 的 IRQ 保持关中断。动机：page fault 路径将来要在其中走 IPC（IPC 含 `schedule`），同步陷入的中断上下文实际需要开中断。
+- `schedule()` 自保：入口 `arch_irq_local_save()`，`switch_to` 后 / `use_old_thread` 出口 `arch_irq_local_restore()`。替代旧契约"ISR 内禁止 schedule"（旧 `task_manager.c` 注释块删除）。
+- aarch64 trap_info 改用 `union irq_source` 表示 + `aarch64_ec_map` 表；删除旧位打包宏（兼容层无引用，零适配）。
+
+**结果**：`run_all` 与 `SERVER_UT=1` 双架构配对通过（维护者确认；具体数字以其运行记录为准）。
 
 ---
 

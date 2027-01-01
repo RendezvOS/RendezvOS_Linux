@@ -30,7 +30,7 @@
 ## 2. 三条会咬人的硬事实
 
 1. **定时器只会发消息。** `rendezvos_timer_event` 到期动作是"投一条消息给一个 port 或一条线程的 inbox"，不是"叫醒某个人"。所以超时只能靠**让定时器投进你等待的那个 port** 来实现——共用一个 port 就顺带保证了"到点一定有消息来"。
-2. **`device_request_irq` 的 affinity 就是「当前 CPU」**，且 ISR 里没有可用的当前线程。→ 认领设备时所在的 CPU 决定 IRQ 落在哪个 CPU；ISR 只能做 ack + 往 port / inbox 投消息，**任何"在 ISR 里等"的写法都不成立**。
+2. **`device_request_irq` 的 affinity 就是「当前 CPU」**，且 ISR 里没有可用的当前线程。→ 认领设备时所在的 CPU 决定 IRQ 落在哪个 CPU；ISR 只能做 ack + 往 port / inbox 投消息，**任何"在 ISR 里等"的写法都不成立**。（core v0.1.3 起：同步陷入的 handler 按 `inherit_irq_state` 继承被中断帧的开关位，可以阻塞/走 IPC；**设备 IRQ 的 ISR 仍然只 ack + 投递**。）
 3. **同步族里没有任何会睡的锁。** 只有 MCS 锁、`cas_lock`、barrier，抢不到只会原地 turn。→ 兼容层里每一次手写自旋都是**裸奔的等待**，下面没有人在替它兜底（[CLAUDE.md §3.3](../../CLAUDE.md) 有界铁律的机制根据）。
 
 ---

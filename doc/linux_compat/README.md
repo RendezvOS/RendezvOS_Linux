@@ -3,7 +3,7 @@
 在 **方案 A（混合内核）** 下，以 [`linux_layer/`](../../linux_layer/) / [`servers/`](../../servers/) 实现 Linux 语义；**不侵入 [`core/`](../../core/)**。
 
 **Core 用法：** 只查 [`core/docs/v0.1/full/`](../../core/docs/v0.1/full/README.md)。  
-**Core 钉扎：** 父仓 HEAD gitlink 为 tag **`v0.1.2`**（`e4dbda9`）。其上小修见 `doc/ai/DECISIONS.md` / core evolution。改 core 须提案。
+**Core 钉扎：** 父仓 HEAD gitlink 为 tag **`v0.1.3`**（`cd74be9`）。其上小修见 `doc/ai/DECISIONS.md` / core evolution。改 core 须提案。
 **仓库总入口：** [`doc/README.md`](../README.md)
 
 ---

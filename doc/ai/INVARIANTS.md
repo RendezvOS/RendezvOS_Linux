@@ -88,6 +88,14 @@ If a change breaks or modifies an invariant, update this file in the same commit
   `switch_to`. Any path that **removes** a thread from those lists or mutates
   `current_thread` must still not race the **owner CPU’s** scheduler on the
   same lists without that lock (or owner-CPU-only execution).
+- `schedule()` saves local IRQs on entry and restores them on every exit
+  (after `switch_to`, and on the `use_old_thread` path) — core v0.1.3. A sync
+  trap whose arch row has `inherit_irq_state` re-enables the interrupted
+  frame’s IRQ state at `trap_handler` entry (NMI / `#DF` / `#MC` and vectors
+  >= 32 stay off), so a sync handler may reach `schedule()` — e.g. page-fault
+  paths doing IPC. The old "no `schedule` inside interrupt handlers"
+  convention is superseded for those rows; the IRQ-reentry gate (next
+  section) still governs device IRQ delivery.
 - Default `sys_exit` sends cleanup to the **shared** `clean_listen` port. Each
   CPU runs a clean server thread that `recv_msg` on that same port, so a reap
   from core0 may run on core1. Cross-CPU teardown must still honor
