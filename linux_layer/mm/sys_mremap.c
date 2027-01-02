@@ -106,7 +106,8 @@ i64 sys_mremap(u64 old_address, u64 old_size, u64 new_size, u64 flags,
                 expand_addr,
                 (size_t)(expand_size / PAGE_SIZE),
                 PAGE_ENTRY_USER | PAGE_ENTRY_VALID | PAGE_ENTRY_WRITE
-                        | PAGE_ENTRY_READ);
+                        | PAGE_ENTRY_READ,
+                false);
 
         if (new_pages)
                 return (i64)old_address;
@@ -121,7 +122,7 @@ i64 sys_mremap(u64 old_address, u64 old_size, u64 new_size, u64 flags,
                 (size_t)(new_size_aligned / PAGE_SIZE),
                 PAGE_ENTRY_USER | PAGE_ENTRY_VALID | PAGE_ENTRY_WRITE
                         | PAGE_ENTRY_READ,
-                64);
+                64, false);
 
         if (!new_mapping)
                 return -LINUX_ENOMEM;

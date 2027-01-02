@@ -30,14 +30,15 @@ static vaddr linux_mmap_default_hint(const linux_proc_resource_t *pa)
 
 static u64 linux_mmap_map_range(linux_proc_resource_t *pa, vaddr hint,
                                 u64 len_aligned, u64 page_num,
-                                ENTRY_FLAGS_t page_flags, bool fixed)
+                                ENTRY_FLAGS_t page_flags, bool fixed,
+                                bool lazy)
 {
         if (fixed) {
                 if ((hint & (PAGE_SIZE - 1)) != 0) {
                         return (u64)(-LINUX_EINVAL);
                 }
                 void *p = linux_mm_map_user_range(
-                        linux_current_vs(), hint, (size_t)page_num, page_flags);
+                        linux_current_vs(), hint, (size_t)page_num, page_flags, lazy);
                 if (!p) {
                         return (u64)(-LINUX_ENOMEM);
                 }
@@ -57,7 +58,7 @@ static u64 linux_mmap_map_range(linux_proc_resource_t *pa, vaddr hint,
 
                 if (linux_mm_range_is_free(linux_current_vs(), hint, (size_t)page_num)) {
                         void *p = linux_mm_map_user_range(
-                                linux_current_vs(), hint, (size_t)page_num, page_flags);
+                                linux_current_vs(), hint, (size_t)page_num, page_flags, lazy);
                         if (p) {
                                 u64 end = (u64)p + len_aligned;
                                 if (pa->mmap_hint < end) {
@@ -118,7 +119,7 @@ static u64 linux_mmap_file(linux_proc_resource_t *tcb, linux_proc_resource_t *pa
 
         hint = fixed ? (vaddr)addr : linux_mmap_pick_hint(pa, addr);
         map_addr = linux_mmap_map_range(
-                pa, hint, len_aligned, page_num, page_flags, fixed);
+                pa, hint, len_aligned, page_num, page_flags, fixed, false);
         if ((i64)map_addr < 0) {
                 return map_addr;
         }
@@ -230,5 +231,5 @@ u64 sys_mmap(u64 addr, u64 length, i64 prot, i64 flags, i64 fd, u64 offset)
         }
 
         return linux_mmap_map_range(
-                pa, hint, len_aligned, page_num, page_flags, fixed);
+                pa, hint, len_aligned, page_num, page_flags, fixed, true);
 }

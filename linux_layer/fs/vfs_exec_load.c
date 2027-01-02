@@ -53,7 +53,7 @@ static vaddr linux_exec_map_scratch(VSpace *vs)
                 LINUX_EXEC_SCRATCH_PAGES,
                 PAGE_ENTRY_USER | PAGE_ENTRY_VALID | PAGE_ENTRY_READ
                         | PAGE_ENTRY_WRITE,
-                32);
+                32, false);
 }
 
 static i64 linux_vfs_page_slice_err(error_t e)

@@ -76,19 +76,31 @@ error_t linux_mm_copy_user_range(VSpace* vs, u64 dst_user_va, u64 src_user_va,
 
 /**
  * Map @p page_num user pages at @p hint (page-aligned; 0 = failure).
- * VA-contiguous only. Physically: try greedy <= 2^BUDDY_MAXORDER pow2 chunks;
- * on buddy failure (fragmentation) shrink chunk to 1 page and continue.
+ * VA-contiguous only.
+ *
+ * @param lazy  When true, reserve the range as LAZY radix leaves (intent flags
+ *              recorded, VALID cleared) WITHOUT allocating physical pages or
+ *              mapping PTEs — demand paging: the first access faults and the
+ *              page-fault handler fills a zeroed page via
+ *              mm_user_utils_fill_page_with_exist_range. Use for anonymous
+ *              memory / brk, whose pages start zeroed and are only needed on
+ *              first touch.
+ *              When false, allocate + zero + map eagerly (file-backed maps and
+ *              mremap, which need page contents present immediately).
+ *
+ * Eager path (lazy=false): try greedy <= 2^BUDDY_MAXORDER pow2 chunks; on buddy
+ * failure (fragmentation) shrink chunk to 1 page and continue.
  */
 void* linux_mm_map_user_range(VSpace* vs, vaddr hint, size_t page_num,
-                              ENTRY_FLAGS_t flags);
+                              ENTRY_FLAGS_t flags, bool lazy);
 
 /**
  * @brief Best-effort map at/above @p search_start (page-aligned); probes
- * forward.
+ * forward. @p lazy semantics as in linux_mm_map_user_range.
  */
 void* linux_mm_map_user_range_search(VSpace* vs, vaddr search_start,
                                      size_t page_num, ENTRY_FLAGS_t flags,
-                                     int max_probes);
+                                     int max_probes, bool lazy);
 
 /** Unmap + drop radix + pmm_free; coalesces contiguous PPN runs (chunked maps).
  */

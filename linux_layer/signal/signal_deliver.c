@@ -145,7 +145,7 @@ static vaddr signal_ensure_sigreturn_page(VSpace *vs,
         rw_flags = PAGE_ENTRY_USER | PAGE_ENTRY_VALID | PAGE_ENTRY_READ
                    | PAGE_ENTRY_WRITE;
         mapped = linux_mm_map_user_range_search(
-                vs, SIGNAL_SIGRETURN_MAP_HINT, 1, rw_flags, 512);
+                vs, SIGNAL_SIGRETURN_MAP_HINT, 1, rw_flags, 512, false);
         if (!mapped)
                 return 0;
 

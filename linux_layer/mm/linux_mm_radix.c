@@ -143,38 +143,16 @@ static ENTRY_FLAGS_t linux_mm_leaf_pte_flags(ENTRY_FLAGS_t leaf_flags)
 }
 
 /*
- * Resolve Page* from a radix leaf's rmap node. leaf->rmap_list is a *list node*
- * on Page::rmap_list (see radix_leaf_link_rmap); after COW there may be several
- * leaves, so leaf->rmap_list.next is not always the Page head.
- *
- * phy_Page_first_addr() returns a physical address (misnamed); callers must PPN().
- */
-static Page* linux_mm_page_from_leaf_rmap(Radix_node_t* leaf)
-{
-        struct list_entry* pos;
-
-        if (!leaf || list_node_is_detached(&leaf->rmap_list))
-                return NULL;
-
-        pos = leaf->rmap_list.next;
-        while (pos != &leaf->rmap_list) {
-                Page* cand = list_entry(pos, Page, rmap_list);
-                MemSection* sec = cand->sec;
-
-                if (sec && sec->page_count > 0) {
-                        Page* base = &sec->pages[0];
-                        if (cand >= base && cand < base + sec->page_count)
-                                return cand;
-                }
-                pos = pos->next;
-        }
-        return NULL;
-}
-
-/*
  * Reinstall one user PTE from radix leaf. Caller already holds L0 big lock
  * covering [linux_mm_l0_lock_lo(page_va), page_end). Not re-entrant with a
  * second L0 acquire (radix_entry_lock is not nested).
+ *
+ * Invariant: a VALID radix leaf always has its PTE present — core binds the
+ * leaf and maps the PTE together (mm_user_utils) and unbinds/unmaps together.
+ * "leaf VALID but PTE missing" therefore violates that invariant and has no
+ * legitimate producer; we report it instead of trying to recover a ppn (the
+ * leaf stores none, and rmap is Page->leaf only, so no cheap reverse lookup
+ * exists). If this ever fires, the fault is upstream and must be fixed there.
  */
 static error_t linux_mm_reinstall_user_pte_l0_held(VSpace* vs, vaddr page_va)
 {
@@ -182,7 +160,6 @@ static error_t linux_mm_reinstall_user_pte_l0_held(VSpace* vs, vaddr page_va)
         vaddr page_end;
         vaddr leaf_va = 0;
         Radix_node_t* leaf = NULL;
-        Page* page = NULL;
         ppn_t ppn;
         ENTRY_FLAGS_t pt_flags = 0;
         ENTRY_FLAGS_t leaf_flags = 0;
@@ -200,24 +177,13 @@ static error_t linux_mm_reinstall_user_pte_l0_held(VSpace* vs, vaddr page_va)
             || !(leaf_flags & (ENTRY_FLAGS_t)PAGE_ENTRY_VALID)) {
                 return -E_REND_NOFOUND;
         }
-        if (list_node_is_detached(&leaf->rmap_list)) {
-                return -E_REND_NOFOUND;
-        }
 
-        /*
-         * Prefer PTE PPN (sync-after-clone: PTE already present). Do not use
-         * list_entry(leaf->rmap_list.next, Page, ...) — after COW that next
-         * is often another leaf; bogus ppn then fails map as
-         * old=0x7db5000 new=0x7db5000000 (PADDR applied to a paddr).
-         */
         ppn = have_mapped(vs, VPN(page_va), &pt_flags, NULL, false, handler);
         if (invalid_ppn(ppn) || !(pt_flags & PAGE_ENTRY_VALID)) {
-                page = linux_mm_page_from_leaf_rmap(leaf);
-                if (!page)
-                        return -E_REND_NOFOUND;
-                ppn = (ppn_t)PPN(phy_Page_first_addr(page));
-                if (invalid_ppn(ppn))
-                        return -E_REND_NOFOUND;
+                pr_error("[MM] invariant broken: leaf VALID but PTE missing "
+                         "at va=%lx\n",
+                         (unsigned long)page_va);
+                return -E_REND_NOFOUND;
         }
 
         pte_flags = linux_mm_leaf_pte_flags(leaf_flags);
@@ -383,7 +349,7 @@ error_t linux_mm_copy_user_range(VSpace* vs, u64 dst_user_va, u64 src_user_va,
 }
 
 void* linux_mm_map_user_range(VSpace* vs, vaddr hint, size_t page_num,
-                              ENTRY_FLAGS_t flags)
+                              ENTRY_FLAGS_t flags, bool lazy)
 {
         size_t mapped_pages = 0;
 
@@ -399,6 +365,37 @@ void* linux_mm_map_user_range(VSpace* vs, vaddr hint, size_t page_num,
         vaddr l0_lo = linux_mm_l0_lock_lo(hint);
         if (vmm_radix_tree_lock_range_big(vs, l0_lo, range_end) != REND_SUCCESS)
                 return NULL;
+
+        if (lazy) {
+                /*
+                 * Demand paging: reserve LAZY leaves only. insert_range records
+                 * the intent flags (minus VALID) and the owning-vspace owner tag
+                 * on each leaf; no physical page is allocated and no PTE is
+                 * mapped. First access faults -> the page-fault handler's lazy
+                 * branch fills a zeroed page. Same owner convention as
+                 * mm_user_utils_set_range_and_fill (root_vs when present).
+                 *
+                 * Lock contract: insert_range requires the L2 band lock with
+                 * RADIX_RL_INSERT (held under the L0 big lock already taken
+                 * above) — same order as mm_user_utils_set_range_and_fill.
+                 */
+                struct map_handler* handler = &percpu(Map_Handler);
+                VSpace* owner_vs = vs->root_vs ? vs->root_vs : vs;
+                tagged_ptr_t owner = tp_new((void*)owner_vs,
+                                            (u16)percpu(cpu_number));
+                error_t err = vmm_radix_tree_lock_range_small_with_big_locked(
+                        handler, vs, hint, range_end, RADIX_RL_INSERT);
+                if (err != REND_SUCCESS) {
+                        (void)vmm_radix_tree_unlock_range_big(
+                                vs, l0_lo, range_end);
+                        return NULL;
+                }
+                err = vmm_radix_tree_insert_range(vs, owner, hint, flags,
+                                                  range_end);
+                (void)vmm_radix_tree_unlock_range_small(vs, hint, range_end);
+                (void)vmm_radix_tree_unlock_range_big(vs, l0_lo, range_end);
+                return err == REND_SUCCESS ? (void*)hint : NULL;
+        }
 
         while (mapped_pages < page_num) {
                 size_t got = linux_mm_fill_one_span(
@@ -423,14 +420,14 @@ out_rollback:
 
 void* linux_mm_map_user_range_search(VSpace* vs, vaddr search_start,
                                      size_t page_num, ENTRY_FLAGS_t flags,
-                                     int max_probes)
+                                     int max_probes, bool lazy)
 {
         vaddr hint = ROUND_DOWN(search_start, PAGE_SIZE);
 
         for (int i = 0; i < max_probes; i++) {
                 if (linux_mm_range_is_free(vs, hint, page_num)) {
                         void* p = linux_mm_map_user_range(
-                                vs, hint, page_num, flags);
+                                vs, hint, page_num, flags, lazy);
                         if (p)
                                 return p;
                 }

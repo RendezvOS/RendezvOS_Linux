@@ -30,7 +30,7 @@ u64 sys_brk(u64 new_brk)
                 void* p = linux_mm_map_user_range(linux_current_vs(),
                                                   (vaddr)old_aligned,
                                                   (size_t)page_num,
-                                                  page_flags);
+                                                  page_flags, true);
                 if (!p) {
                         /* Linux brk: failure returns current brk unchanged. */
                         return pa->brk;
