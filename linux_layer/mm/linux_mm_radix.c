@@ -455,11 +455,81 @@ error_t linux_mm_unmap_user_range(VSpace* vs, vaddr start, size_t page_num)
                 return -E_RENDEZVOS;
 
         /*
-         * Chunked map → non-contiguous PPNs across chunks. leaf_unbind_range
-         * requires a contiguous PPN run — coalesce from PTEs, not one shot.
+         * Two page kinds share a range after demand paging:
+         *  - LAZY reservation: no PTE, no physical page. Drop the radix
+         *    reservation with a RADIX_RL_DELETE band acquire — the acquire
+         *    itself validates each crossed leaf (rejecting any VALID leaf) and
+         *    then clears every non-VALID leaf, all inside the acquire.
+         *  - resident (VALID leaf + PTE): unbind + unmap + pmm_free via
+         *    clean_range_and_unfill. Chunked map → non-contiguous PPNs, so
+         *    coalesce the contiguous PPN run from PTEs, not one shot.
+         *
+         * Classification reads radix flags with a raw query_range under the L0
+         * lock already held. It deliberately does NOT take a per-page
+         * QUERY_OR_CHANGE L2 lock: radix_lock_ensure_path only builds missing
+         * tables for RADIX_RL_INSERT, so a query-lock on a table-less range
+         * fails with -E_REND_NOFOUND — the exact trap that made the mmap hint
+         * search misread unmapped probes as "occupied" and silently drop
+         * signals. The LAZY/resident decision is advisory only; the DELETE
+         * acquire re-validates under L2, so a stale classification fails safe.
          */
         while (done < page_num) {
                 vaddr page_va = start + done * PAGE_SIZE;
+                vaddr page_end;
+                ENTRY_FLAGS_t radix_flags = 0;
+                error_t err;
+
+                if (!vmm_radix_tree_calculate_end_check(page_va, 1, &page_end)) {
+                        (void)vmm_radix_tree_unlock_range_big(
+                                vs, l0_lo, range_end);
+                        return -E_IN_PARAM;
+                }
+
+                (void)vmm_radix_tree_query_range(
+                        vs, page_va, page_end, &radix_flags, NULL);
+
+                if (radix_flags & (ENTRY_FLAGS_t)PAGE_ENTRY_LAZY) {
+                        /* Coalesce the consecutive LAZY run, then drop it in
+                         * one DELETE acquire (all tables on the run exist). */
+                        size_t run = 1;
+                        while (done + run < page_num) {
+                                vaddr next_va = start + (done + run) * PAGE_SIZE;
+                                vaddr next_end;
+                                ENTRY_FLAGS_t nf = 0;
+
+                                if (!vmm_radix_tree_calculate_end_check(
+                                            next_va, 1, &next_end)) {
+                                        break;
+                                }
+                                if (vmm_radix_tree_query_range(
+                                            vs, next_va, next_end, &nf, NULL)
+                                    != REND_SUCCESS
+                                    || !(nf & (ENTRY_FLAGS_t)PAGE_ENTRY_LAZY)) {
+                                        break;
+                                }
+                                run++;
+                        }
+
+                        vaddr lazy_end = page_va + (vaddr)run * PAGE_SIZE;
+                        err = vmm_radix_tree_lock_range_small_with_big_locked(
+                                handler, vs, page_va, lazy_end,
+                                RADIX_RL_DELETE);
+                        if (err != REND_SUCCESS) {
+                                (void)vmm_radix_tree_unlock_range_big(
+                                        vs, l0_lo, range_end);
+                                return err;
+                        }
+                        (void)vmm_radix_tree_unlock_range_small(
+                                vs, page_va, lazy_end);
+                        done += run;
+                        continue;
+                }
+
+                /*
+                 * Resident (or a hole): PTE-driven unfill. A hole has no PTE,
+                 * so have_mapped is invalid and we report it — same behaviour
+                 * as before demand paging.
+                 */
                 ENTRY_FLAGS_t pte_flags = 0;
                 int pte_level = 3;
                 ppn_t run_ppn = have_mapped(vs,
@@ -469,7 +539,6 @@ error_t linux_mm_unmap_user_range(VSpace* vs, vaddr start, size_t page_num)
                                             false,
                                             handler);
                 size_t run = 1;
-                error_t err;
 
                 if (invalid_ppn(run_ppn)) {
                         (void)vmm_radix_tree_unlock_range_big(

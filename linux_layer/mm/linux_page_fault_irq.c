@@ -176,7 +176,6 @@ static void linux_trap_pf_handler(struct trap_info *info)
          */
 
         bool radix_is_write = (nflags & PAGE_ENTRY_WRITE);
-        bool radix_is_exec = (nflags & PAGE_ENTRY_EXEC);
 
         page_mapped = !invalid_ppn(ppn) && (pt_flags & PAGE_ENTRY_VALID);
         in_radix = (ne == REND_SUCCESS);
@@ -198,18 +197,16 @@ static void linux_trap_pf_handler(struct trap_info *info)
                         goto unhandled_fault;
                 }
 
-                if (radix_is_write && !(nflags & PAGE_ENTRY_WRITE)) {
-                        pr_error(
-                                "[MM] radix/ fault mismatch: write on RO lazy page at 0x%lx\n",
-                                fault_addr);
-                        goto handle_read_only_violation;
-                }
-                if (radix_is_exec && !(nflags & PAGE_ENTRY_EXEC)) {
-                        pr_error(
-                                "[MM] radix/ fault mismatch: exec on NX lazy page at 0x%lx\n",
-                                fault_addr);
-                        goto handle_read_only_violation;
-                }
+                /*
+                 * No upfront permission check here: a LAZY page has no PTE, so
+                 * a write/exec fault on it is a not-present fault (x86 sets the
+                 * write bit regardless of presence; aarch64 sets wnR). Whether
+                 * the access is actually permitted is decided by the flags we
+                 * bind into the new PTE below — a genuinely read-only mapping
+                 * faults again after fill and is caught by Category 3/4/6. An
+                 * old "radix_is_write && !(nflags & WRITE)" guard here compared
+                 * nflags against itself and could never fire.
+                 */
 
                 vaddr page_end;
                 if (!vmm_radix_tree_calculate_end_check(aligned, 1, &page_end))
