@@ -283,7 +283,10 @@ if (result >= 0) {
    - Server 测例：验证 reaper 线程的 FSM 行为
 
 3. **性能优化**（可选）：
-   - 如果需要区分冷/热页面，可以考虑添加 A/D 位跟踪
+   - 冷/热页面区分：A 位（访问跟踪）已在 core 落地（commit `f6519b8`）——
+     `PAGE_ENTRY_ACCESSED`（bit60，软件区）+ `have_mapped` 的 `entry_flags_out`
+     in-out mask（读出的同时可清硬件位）+ `arch_entry_clear_accessed`；
+     D 位（脏跟踪，换写回判据）仍 deferred
    - 优化 C3 扫描函数的锁粒度
 
 ---
